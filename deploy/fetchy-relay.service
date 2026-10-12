@@ -1,0 +1,16 @@
+[Unit]
+Description=Fetchy reverse-connect relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Splice only. No customer PSK. Collectors reverse-connect with a token.
+# Senders use this host as --to. Tokens load at start.
+ExecStart=/usr/local/bin/fetchy relay --front tcp/443,tcp/80 --token-dir /etc/fetchy/tokens --max-connections 256
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

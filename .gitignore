@@ -1,0 +1,13 @@
+bulkhaul
+/fetchy
+/fetchy.exe
+/dist/
+
+# Isolated worktrees
+.worktrees/
+
+# Session logs
+session-*.md
+
+# Code vetter instructions
+CODE_VETTER.md

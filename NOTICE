@@ -1,0 +1,8 @@
+Fetchy
+Copyright 2026 OSINFO (https://osinfo.com)
+
+This product is built by osinfo.com and licensed under the Apache License,
+Version 2.0. See the LICENSE file in the source tree.
+
+Fetchy includes third-party Go modules; those remain under their own licenses
+as recorded in go.mod / go.sum.

@@ -1,0 +1,18 @@
+[Unit]
+Description=Fetchy collector
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Multi-PSK. default.key keeps old SNI-localhost senders working.
+# Enroll: genkey --output /etc/fetchy/keys/acme.key && systemctl restart fetchy-receive
+# See docs/HOWTO-keys.md.
+ExecStart=/usr/local/bin/fetchy receive --key-dir /etc/fetchy/keys --output /data/incoming --max-connections 64
+Restart=always
+RestartSec=2
+# No WatchdogSec: fetchy does not sd_notify.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

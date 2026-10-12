@@ -1,0 +1,15 @@
+[Unit]
+Description=Fetchy listening-post redirector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Splice only. No PSK. Senders use this host; backend is the collector.
+ExecStart=/usr/local/bin/fetchy redirect --front tcp/443,tcp/80 --backend fetchy.osinfo.com --max-connections 256
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
