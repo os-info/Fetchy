@@ -57,12 +57,12 @@ func TestExplainReach_HTTPStatusIsWrongPeer(t *testing.T) {
 }
 
 func TestExplainReach_Refused(t *testing.T) {
-	err := ExplainReach("jump-host:443", errors.New("dial tcp 100.1.2.3:443: connect: connection refused"))
+	err := ExplainReach("nas-jump:443", errors.New("dial tcp 100.1.2.3:443: connect: connection refused"))
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	msg := err.Error()
-	for _, want := range []string{"jump-host:443", "connection refused", "receive"} {
+	for _, want := range []string{"nas-jump:443", "connection refused", "receive"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing %q in:\n%s", want, msg)
 		}

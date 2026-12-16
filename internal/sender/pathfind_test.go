@@ -282,7 +282,11 @@ func TestPathfind_ReceiveOneReturnsWhenSenderAborts(t *testing.T) {
 	srcDir, dstDir := t.TempDir(), t.TempDir()
 	// Let in-flight store.Save finish before TempDir RemoveAll.
 	t.Cleanup(func() { time.Sleep(50 * time.Millisecond) })
-	payload := bytes.Repeat([]byte("a"), 512<<10) // 2 pieces so abort can land before Complete
+	// The receiver grants each connection a 4 MiB credit window, so a payload
+	// that fits in it can be fully sent and received before the sender's
+	// abort lands, and then a nil return is correct. 12 MiB cannot: the sender
+	// is still mid-transfer when the first have cancels it.
+	payload := bytes.Repeat([]byte("a"), 12<<20)
 	src := filepath.Join(srcDir, "f.bin")
 	if err := os.WriteFile(src, payload, 0600); err != nil {
 		t.Fatal(err)
@@ -322,6 +326,7 @@ func TestPathfind_ReceiveOneReturnsWhenSenderAborts(t *testing.T) {
 		PieceSize:   256 << 10,
 		BlockSize:   16 << 10,
 		Connections: 1,
+		SendWindow:  2 * (256 << 10), // keep the send partial when it is cancelled
 		OnHave: func(uint32) {
 			once.Do(sendCancel)
 		},

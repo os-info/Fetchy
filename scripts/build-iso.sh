@@ -7,8 +7,8 @@
 # Options:
 #   --base-iso <path>     Path to antiX base ISO (downloaded if missing)
 #   --binary <path>       Path to Fetchy Linux binary (default: dist/fetchy-linux-amd64)
-#   --boot-mode <mode>    Boot mode: kiosk, desktop, auto (default: desktop)
-#   --agent-config <file> Optional: embed agent config for auto mode
+#   --boot-mode <mode>    Boot mode: kiosk, desktop (default: desktop)
+#   --agent-config <file> Reserved for a future auto mode (currently refused)
 #   --output <path>       Output ISO path (default: fetchy-live.iso)
 #   --sha256 <hex>        SHA256 of the base ISO (required; or set ANTIX_SHA256)
 #   --help                Show this help
@@ -58,8 +58,15 @@ done
 
 # SECURITY: Validate boot mode early to prevent unexpected behavior (M14 — MEDIUM).
 case "$BOOT_MODE" in
-    kiosk|desktop|auto) ;;
-    *) echo "ERROR: Invalid boot mode: $BOOT_MODE (valid: kiosk, desktop, auto)"; exit 1;;
+    kiosk|desktop) ;;
+    auto)
+        # The old auto mode installed a systemd unit running
+        # "fetchy acquire --headless". antiX boots sysvinit/runit (the unit
+        # never ran) and acquire has no --headless flag. Refuse instead of
+        # shipping an ISO that silently does nothing.
+        echo "ERROR: --boot-mode auto is not supported yet (use desktop or kiosk; run fetchy from the console)"
+        exit 1;;
+    *) echo "ERROR: Invalid boot mode: $BOOT_MODE (valid: kiosk, desktop)"; exit 1;;
 esac
 
 if [[ -z "$ANTIX_SHA256" ]]; then
@@ -72,7 +79,7 @@ fi
 }
 
 # Check dependencies
-for cmd in unsquashfs mksquashfs xorriso; do
+for cmd in unsquashfs mksquashfs xorriso md5sum sha256sum; do
     if ! command -v "$cmd" &>/dev/null; then
         echo "ERROR: $cmd not found. Install squashfs-tools and xorriso."
         exit 1
@@ -82,7 +89,7 @@ done
 # Check binary exists
 if [[ ! -f "$BINARY" ]]; then
     echo "ERROR: Fetchy binary not found: $BINARY"
-    echo "Build it first: make cross-compile"
+    echo "Build it first: make iso (or make build-for OS=linux ARCH=amd64)"
     exit 1
 fi
 
@@ -133,12 +140,25 @@ echo "[3/6] Installing Fetchy into filesystem..."
 sudo cp "$BINARY" "${ROOT_DIR}/usr/local/bin/fetchy"
 sudo chmod 700 "${ROOT_DIR}/usr/local/bin/fetchy"
 
-# Install forensic tool dependencies if available in repos
+# Install forensic tool dependencies if available in repos. The chroot needs
+# a resolver; the base image's own resolv.conf is put back afterwards.
+RESOLV_BAK=""
+if [[ -e "${ROOT_DIR}/etc/resolv.conf" || -L "${ROOT_DIR}/etc/resolv.conf" ]]; then
+    RESOLV_BAK="${WORK_DIR}/resolv.conf.base"
+    sudo cp -a "${ROOT_DIR}/etc/resolv.conf" "$RESOLV_BAK"
+fi
+sudo rm -f "${ROOT_DIR}/etc/resolv.conf"
+sudo cp /etc/resolv.conf "${ROOT_DIR}/etc/resolv.conf"
 sudo chroot "$ROOT_DIR" apt-get update -qq 2>/dev/null || true
 for pkg in dc3dd smartmontools hdparm pv dialog; do
     sudo chroot "$ROOT_DIR" apt-get install -y -qq "$pkg" 2>/dev/null || \
         echo "  Warning: $pkg not available, skipping"
 done
+sudo chroot "$ROOT_DIR" apt-get clean 2>/dev/null || true
+sudo rm -f "${ROOT_DIR}/etc/resolv.conf"
+if [[ -n "$RESOLV_BAK" ]]; then
+    sudo cp -a "$RESOLV_BAK" "${ROOT_DIR}/etc/resolv.conf"
+fi
 
 # Create desktop shortcut
 sudo mkdir -p "${ROOT_DIR}/usr/share/applications"
@@ -158,6 +178,7 @@ echo "[4/6] Configuring boot mode: $BOOT_MODE"
 case "$BOOT_MODE" in
     kiosk)
         # Auto-login and start Fetchy TUI
+        sudo mkdir -p "${ROOT_DIR}/etc/xdg/autostart"
         sudo tee "${ROOT_DIR}/etc/xdg/autostart/fetchy-kiosk.desktop" > /dev/null <<KIOSK
 [Desktop Entry]
 Name=Fetchy Kiosk
@@ -206,20 +227,32 @@ sudo mksquashfs "$ROOT_DIR" "$SQUASHFS" -comp xz -b 256K
 
 # Step 6: Build ISO
 echo "[6/6] Building ISO..."
-xorriso -as mkisofs \
-    -iso-level 3 \
-    -full-iso9660-filenames \
-    -volid "FETCHY_LIVE" \
-    -eltorito-boot isolinux/isolinux.bin \
-    -eltorito-catalog isolinux/boot.cat \
-    -no-emul-boot -boot-load-size 4 -boot-info-table \
-    -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin 2>/dev/null || true \
-    -output "$OUTPUT" \
-    "$ISO_DIR" 2>/dev/null
+# Rebuild the ISO from the base image: same volume id, same El Torito BIOS
+# and UEFI entries, same isohybrid MBR/GPT. Only the live root (and its
+# checksum file, when the base ships one) is replaced.
+SQUASH_REL="${SQUASHFS#"$ISO_DIR"}"
+MAP_ARGS=(-map "$SQUASHFS" "$SQUASH_REL")
+if [[ -f "${SQUASHFS}.md5" ]]; then
+    SQUASH_NAME="$(basename "$SQUASHFS")"
+    sudo rm -f "${SQUASHFS}.md5"
+    (cd "$(dirname "$SQUASHFS")" && md5sum "$SQUASH_NAME") | sudo tee "${SQUASHFS}.md5" > /dev/null
+    MAP_ARGS+=(-map "${SQUASHFS}.md5" "${SQUASH_REL}.md5")
+fi
+rm -f "$OUTPUT"
+xorriso -indev "$BASE_ISO" -outdev "$OUTPUT" \
+    "${MAP_ARGS[@]}" \
+    -boot_image any replay
+if [[ ! -s "$OUTPUT" ]]; then
+    echo "ERROR: xorriso did not write $OUTPUT"
+    exit 1
+fi
+OUT_SHA256="$(sha256sum "$OUTPUT" | cut -d' ' -f1)"
+echo "$OUT_SHA256  $(basename "$OUTPUT")" > "${OUTPUT}.sha256"
 
 echo ""
 echo "=== ISO built successfully ==="
 echo "Output: $OUTPUT"
 echo "Size:   $(du -h "$OUTPUT" | cut -f1)"
+echo "SHA256: $OUT_SHA256 (also in ${OUTPUT}.sha256)"
 echo ""
 echo "Write to USB: sudo dd if=$OUTPUT of=/dev/sdX bs=4M status=progress"

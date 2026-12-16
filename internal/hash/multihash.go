@@ -30,8 +30,8 @@ type MultiHasher struct {
 // NewMultiHasher creates a new MultiHasher
 func NewMultiHasher() *MultiHasher {
 	h := &MultiHasher{
-		md5:    md5.New(),
-		sha1:   sha1.New(),
+		md5:    md5.New(),  // nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-md5 -- forensic reference hash reported beside SHA-256 for matching against case records, not used for integrity or signatures
+		sha1:   sha1.New(), // nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-sha1 -- forensic reference hash reported beside SHA-256 for matching against case records, not used for integrity or signatures
 		sha256: sha256.New(),
 	}
 	h.writer = io.MultiWriter(h.md5, h.sha1, h.sha256)

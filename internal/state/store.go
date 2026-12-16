@@ -1,7 +1,9 @@
 package state
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -24,6 +26,7 @@ type Sidecar struct {
 type Store struct {
 	bitfieldPath string
 	sidecarPath  string
+	hashesPath   string
 	manifestID   string
 	pieceCount   int
 	pieceSize    int64
@@ -39,7 +42,11 @@ func ResumeKey(m *manifest.Manifest) string {
 	}
 	h := sha256.New()
 	fmt.Fprintf(h, "fetchy-resume-v1\ncase=%s\npiece=%d\n", m.Case, m.PieceSize)
-	for _, f := range m.Files {
+	// Index, not a copy of each entry: a receiver session may set
+	// Files[i].SourceDigest while another session computes this key, and
+	// only Path, Size and IsDir are read here.
+	for i := range m.Files {
+		f := &m.Files[i]
 		if f.IsDir {
 			continue
 		}
@@ -66,6 +73,7 @@ func NewStore(outputDir, manifestID string, pieceCount int, pieceSize int64) (*S
 	return &Store{
 		bitfieldPath: filepath.Join(dir, manifestID+".bitfield"),
 		sidecarPath:  filepath.Join(dir, manifestID+".sidecar.json"),
+		hashesPath:   filepath.Join(dir, manifestID+".hashes"),
 		manifestID:   manifestID,
 		pieceCount:   pieceCount,
 		pieceSize:    pieceSize,
@@ -124,12 +132,89 @@ func (s *Store) Load() (*Bitfield, Sidecar, error) {
 	return bf, sc, nil
 }
 
-// Delete removes the bitfield and sidecar. Missing files are not an error.
+// Delete removes the bitfield, sidecar and piece hashes. Missing files are
+// not an error.
 func (s *Store) Delete() error {
 	if err := removeIfPresent(s.bitfieldPath); err != nil {
 		return err
 	}
+	if err := removeIfPresent(s.hashesPath); err != nil {
+		return err
+	}
 	return removeIfPresent(s.sidecarPath)
+}
+
+// The piece-hash file <id>.hashes holds the SHA-256 of every piece verified
+// against the sender's hash frame: a fixed header, then 32 bytes per piece
+// at offset header+32*piece (all zero: not verified). It is written in place
+// as each piece verifies, so a resume knows the hashes of the pieces it
+// already holds without reading the destination again.
+const hashesMagic = "FHASHES1"
+
+const hashesHeaderLen = 24 // magic, piece count (uint32), reserved, piece size (int64)
+
+func (s *Store) hashesHeader() []byte {
+	h := make([]byte, hashesHeaderLen)
+	copy(h, hashesMagic)
+	binary.BigEndian.PutUint32(h[8:], uint32(s.pieceCount))
+	binary.BigEndian.PutUint64(h[16:], uint64(s.pieceSize))
+	return h
+}
+
+// SaveHash records the verified hash of piece.
+func (s *Store) SaveHash(piece uint32, sum [32]byte) error {
+	if int(piece) >= s.pieceCount {
+		return fmt.Errorf("state: piece %d out of range", piece)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.hashesPath), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.hashesPath, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	want := s.hashesHeader()
+	got := make([]byte, hashesHeaderLen)
+	if n, _ := f.ReadAt(got, 0); n != hashesHeaderLen || !bytes.Equal(got, want) {
+		// New, or written for another piece layout: start over.
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := f.WriteAt(want, 0); err != nil {
+			return err
+		}
+	}
+	_, err = f.WriteAt(sum[:], int64(hashesHeaderLen)+32*int64(piece))
+	return err
+}
+
+// LoadHashes fills dst (len = piece count) with the saved verified hashes;
+// pieces never verified stay zero. A missing or foreign file loads nothing.
+func (s *Store) LoadHashes(dst [][32]byte) (int, error) {
+	raw, err := os.ReadFile(s.hashesPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if len(raw) < hashesHeaderLen || !bytes.Equal(raw[:hashesHeaderLen], s.hashesHeader()) {
+		return 0, nil
+	}
+	body := raw[hashesHeaderLen:]
+	n := 0
+	var zero [32]byte
+	for i := range dst {
+		if len(body) < 32*(i+1) {
+			break
+		}
+		copy(dst[i][:], body[32*i:32*(i+1)])
+		if dst[i] != zero {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Reconstruct hashes on-disk piece bytes in [dirtyFrom, TotalPieces) and

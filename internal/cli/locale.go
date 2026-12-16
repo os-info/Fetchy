@@ -59,6 +59,8 @@ func applyHelpLocale() {
 	relayCmd.Example = i18n.T(relayExample)
 	versionCmd.Short = i18n.T(versionShort)
 	versionCmd.Long = i18n.T(versionLong)
+	docsCmd.Short = i18n.T(docsShort)
+	docsCmd.Long = i18n.T(docsLong)
 	allowSleep := i18n.T(i18n.AllowSleepFlagEN)
 	persist := i18n.T(i18n.PersistFlagEN)
 	for _, c := range []*cobra.Command{sendCmd, acquireCmd, getCmd} {

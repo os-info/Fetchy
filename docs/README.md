@@ -7,7 +7,7 @@ Fetchy is a high-performance, cross-platform bulk file transfer tool for moving 
 ### Key Features
 
 - **TB-scale files**: 4 MiB pieces / 256 KiB blocks by default; no JSON/base64 payload
-- **Resilient transfers**: Reconstructible bitfield; interrupt does not delete resume state. File resume seeks past the have-prefix (even with `--digest`); dest is hashed when complete. Non-seekable sources still print Resume scan while walking that prefix
+- **Resilient transfers**: Reconstructible bitfield; interrupt does not delete resume state. File resume seeks past the have-prefix (even with `--digest`, which continues from saved hash state); dest is hashed once when complete and compared with the source digest. Non-seekable sources still print Resume scan while walking that prefix
 - **Stay awake**: client commands hold idle OS sleep until they exit (`--allow-sleep` to opt out)
 - **Persist**: `send --persist` redials with backoff through ISP drops until complete
 - **Integrity**: Receiver SHA-256s piece bytes from disk before setting a have-bit

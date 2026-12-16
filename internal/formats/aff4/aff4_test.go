@@ -2,6 +2,9 @@ package aff4
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,4 +160,45 @@ func TestWriter_Metadata(t *testing.T) {
 		}
 	}
 	t.Error("information.turtle not found in archive")
+}
+
+// The aff4:hash "sha256:" value must be the SHA-256 of the image bytes. It
+// used to be the XOR of per-segment SHA-256 values.
+func TestWriter_HashIsImageSHA256(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "h.aff4")
+	w, err := NewWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.segmentSize = 4096 // several segments
+	w.segBuf = make([]byte, w.segmentSize)
+	data := make([]byte, 4096*5+123)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finalize(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	var turtle []byte
+	for _, f := range zr.File {
+		if f.Name == "information.turtle" {
+			rc, _ := f.Open()
+			turtle, _ = io.ReadAll(rc)
+			rc.Close()
+		}
+	}
+	sum := sha256.Sum256(data)
+	want := "sha256:" + hex.EncodeToString(sum[:])
+	if !strings.Contains(string(turtle), want) {
+		t.Fatalf("information.turtle lacks %s:\n%s", want, turtle)
+	}
 }

@@ -16,10 +16,10 @@ func TestFormat_IPAndName(t *testing.T) {
 	oldAddr, oldIP := lookupAddr, lookupIP
 	t.Cleanup(func() { lookupAddr, lookupIP = oldAddr, oldIP })
 	lookupAddr = func(context.Context, string) ([]string, error) {
-		return []string{"collector.example.ts.net."}, nil
+		return []string{"host.example.net."}, nil
 	}
-	got := Format(&net.TCPAddr{IP: net.ParseIP("100.64.1.2"), Port: 54321})
-	want := "collector.example.ts.net (100.64.1.2:54321)"
+	got := Format(&net.TCPAddr{IP: net.ParseIP("100.64.0.11"), Port: 54321})
+	want := "host.example.net (100.64.0.11:54321)"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
@@ -41,15 +41,15 @@ func TestDescribeHost(t *testing.T) {
 	oldAddr, oldIP := lookupAddr, lookupIP
 	t.Cleanup(func() { lookupAddr, lookupIP = oldAddr, oldIP })
 	lookupIP = func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("100.64.0.14")}}, nil
+		return []net.IPAddr{{IP: net.ParseIP("100.64.0.10")}}, nil
 	}
-	if got := DescribeHost("jump-host"); got != "jump-host (100.64.0.14)" {
+	if got := DescribeHost("nas-jump"); got != "nas-jump (100.64.0.10)" {
 		t.Fatalf("name: %q", got)
 	}
 	lookupAddr = func(context.Context, string) ([]string, error) {
-		return []string{"jump-host."}, nil
+		return []string{"nas-jump."}, nil
 	}
-	if got := DescribeHost("100.64.0.14"); got != "jump-host (100.64.0.14)" {
+	if got := DescribeHost("100.64.0.10"); got != "nas-jump (100.64.0.10)" {
 		t.Fatalf("ip: %q", got)
 	}
 }

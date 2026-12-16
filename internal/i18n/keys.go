@@ -57,7 +57,8 @@ const (
 	KResumeVerify      = "Resume verify: %d/%d pieces (%.1f%%), %d matched, %.1f MB/s, ETA %s"
 	KResumeScan        = "Resume scan: %.1f / %.1f GB skipped (%.1f%%), %.1f MB/s, ETA %s to first new piece"
 	KResumeScanDone    = "Resume scan done: skipped %.1f GB in %s"
-	KResumeSkipHash    = "Resume: skipping source re-hash of %s (%s already on dest); dest will be hashed when complete"
+	KResumeHashCont    = "Resume: continuing the source hash of %s from saved state (%s already hashed)"
+	KResumeHashGap     = "Resume: hashing %[2]s of %[1]s not covered by saved hash state (read once, not sent)"
 	KPersistRetry      = "network down; retry in %s"
 	KPersistFlag       = PersistFlagEN
 	KAllowSleepFlag    = AllowSleepFlagEN

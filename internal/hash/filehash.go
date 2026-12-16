@@ -1,6 +1,7 @@
 package hash
 
 import (
+	"context"
 	"fmt"
 	"hash"
 	"io"
@@ -28,6 +29,11 @@ type FileDigest struct {
 	// DestOnly means the sender skipped a source re-hash on resume; the
 	// receiver should hash dest when the transfer completes and not compare.
 	DestOnly bool `json:"dest_only,omitempty"`
+	// Running means the receiver computed this dest digest while the file
+	// arrived (receive --running-hash): every byte re-read from the dest
+	// file in order after its piece verified, instead of one read after the
+	// last piece. StartedUTC is then when the first byte was hashed.
+	Running bool `json:"running,omitempty"`
 }
 
 // FileHasher computes the selected whole-file digests in one pass.
@@ -121,54 +127,54 @@ func HashFile(path string, algos []string) (FileDigest, error) {
 
 // HashFileProgress is HashFile with optional progress callbacks.
 func HashFileProgress(path string, algos []string, onProgress ProgressFunc) (FileDigest, error) {
-	h, err := NewFileHasher(algos)
-	if err != nil {
+	return HashFileContext(context.Background(), path, algos, onProgress)
+}
+
+// HashFileContext is HashFileProgress that stops when ctx is done. It reads
+// the file once, in large sequential reads with a readahead hint, and hashes
+// every algorithm concurrently with the read (pipe.go). Progress starts at
+// (0, size), is throttled to one call per progressEvery, and ends with
+// (size, size) on success. done only counts bytes every algorithm has hashed.
+func HashFileContext(ctx context.Context, path string, algos []string, onProgress ProgressFunc) (FileDigest, error) {
+	if _, err := NewFileHasher(algos); err != nil {
 		return FileDigest{}, err
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return FileDigest{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil {
 		return FileDigest{}, err
 	}
 	total := st.Size()
-	w := io.Writer(h)
+	var onHashed func(int64)
 	if onProgress != nil {
-		w = &progressWriter{w: h, total: total, report: onProgress}
 		onProgress(0, total)
+		var done int64
+		var last time.Time
+		onHashed = func(n int64) {
+			done += n
+			now := time.Now()
+			if last.IsZero() || now.Sub(last) >= progressEvery || done == total {
+				onProgress(done, total)
+				last = now
+			}
+		}
 	}
-	if _, err := io.Copy(w, f); err != nil {
+	d, err := hashOpen(ctx, f, path, algos, onHashed)
+	if err != nil {
 		return FileDigest{}, err
 	}
 	if onProgress != nil {
 		onProgress(total, total)
 	}
-	d := h.Finish()
-	d.Path = path
 	return d, nil
 }
 
-type progressWriter struct {
-	w      io.Writer
-	n      int64
-	total  int64
-	last   time.Time
-	report ProgressFunc
-}
-
-func (p *progressWriter) Write(b []byte) (int, error) {
-	n, err := p.w.Write(b)
-	p.n += int64(n)
-	now := time.Now()
-	if p.last.IsZero() || now.Sub(p.last) >= 200*time.Millisecond || p.n == p.total {
-		p.report(p.n, p.total)
-		p.last = now
-	}
-	return n, err
-}
+// progressEvery throttles progress callbacks.
+const progressEvery = 200 * time.Millisecond
 
 // Compare reports whether dest matches source for every algorithm present on source.
 // Empty or nil source algorithms fail closed (L-10).

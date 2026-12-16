@@ -16,7 +16,7 @@ const acquireLongRU = `Снимает то, что эксперт уже мож�
   --output PATH   Локальный файл. Для all: PATH — образ диска; triage —
                   PATH с .triage.tar.gz, память — .memory.raw.
   --to HOST       Тот же путь v2, что fetchy send. Удалённый диск всегда raw.
-                  --format только локально (raw, split, e01, aff4).
+                  --format только локально (raw, split, aff4).
 
 --list-disks печатает устройства и выходит; ключ не нужен.
 --disk должен быть из этого списка. Linux /dev/sda; Windows \\\\.\\PhysicalDrive0.
@@ -50,7 +50,7 @@ Profile
 Ziel
   --output PATH   Lokale Datei. Bei all: PATH ist das Plattenimage.
   --to HOST       Derselbe v2-Pfad wie fetchy send. Entfernte Platte immer raw.
-                  --format nur lokal (raw, split, e01, aff4).
+                  --format nur lokal (raw, split, aff4).
 
 --list-disks listet Geräte und beendet; kein Schlüssel nötig.
 --disk muss aus dieser Liste stammen.

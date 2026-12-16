@@ -38,12 +38,21 @@ func writeToken(t *testing.T, dir, slot string) relaytoken.Token {
 
 func startRelay(t *testing.T, store *relaytoken.Store) *Relay {
 	t.Helper()
+	return startRelayWith(t, store, nil)
+}
+
+// startRelayWith lets a test adjust the relay before Start.
+func startRelayWith(t *testing.T, store *relaytoken.Store, tweak func(*Relay)) *Relay {
+	t.Helper()
 	r, err := New(Config{
 		ListenTCP: []int{0},
 		Tokens:    store,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tweak != nil {
+		tweak(r)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

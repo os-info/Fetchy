@@ -9,10 +9,15 @@ import (
 
 // Limiter implements a token bucket rate limiter for bandwidth control.
 // It allows bursting up to maxBurst bytes and refills at the specified rate.
+//
+// One Limiter may be shared by many goroutines (for example every data
+// connection of a send): the cap is then on their sum. Wait reserves its
+// bytes up front, so the bucket can go into debt and concurrent callers
+// are served in arrival order instead of racing for each refill.
 type Limiter struct {
 	mu         sync.Mutex
 	rate       int64     // bytes per second (0 means unlimited)
-	bucket     int64     // current tokens available
+	bucket     float64   // current tokens available; negative = reserved debt
 	maxBurst   int64     // max bucket size (burst capacity)
 	lastUpdate time.Time // last time tokens were added
 }
@@ -33,7 +38,7 @@ func NewLimiter(bytesPerSecond int64, maxBurst int64) *Limiter {
 
 	return &Limiter{
 		rate:       bytesPerSecond,
-		bucket:     maxBurst, // Start with full bucket
+		bucket:     float64(maxBurst), // Start with full bucket
 		maxBurst:   maxBurst,
 		lastUpdate: time.Now(),
 	}
@@ -44,69 +49,63 @@ func Unlimited() *Limiter {
 	return NewLimiter(0, 0)
 }
 
+// refillLocked adds the tokens earned since lastUpdate (fractions kept).
+func (l *Limiter) refillLocked(now time.Time) {
+	if l.rate > 0 {
+		elapsed := now.Sub(l.lastUpdate).Seconds()
+		if elapsed > 0 {
+			l.bucket += elapsed * float64(l.rate)
+			if l.bucket > float64(l.maxBurst) {
+				l.bucket = float64(l.maxBurst)
+			}
+		}
+	}
+	l.lastUpdate = now
+}
+
 // Wait blocks until n bytes can be consumed, respecting context cancellation.
 // Returns immediately if the limiter is unlimited (rate == 0).
-// For large requests exceeding maxBurst, it will wait in chunks.
+// Requests larger than maxBurst are allowed; they wait n/rate overall.
+// A cancelled wait gives its reservation back and returns ctx.Err().
 func (l *Limiter) Wait(ctx context.Context, n int64) error {
 	if n <= 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	l.mu.Lock()
-	// Check for unlimited
 	if l.rate == 0 {
 		l.mu.Unlock()
 		return nil
 	}
+	l.refillLocked(time.Now())
+	l.bucket -= float64(n)
+	var wait time.Duration
+	if l.bucket < 0 {
+		wait = time.Duration(-l.bucket / float64(l.rate) * float64(time.Second))
+	}
 	l.mu.Unlock()
 
-	// Process in chunks up to maxBurst size
-	remaining := n
-	for remaining > 0 {
-		// Determine how much to consume this iteration
-		l.mu.Lock()
-		toConsume := remaining
-		if toConsume > l.maxBurst {
-			toConsume = l.maxBurst
-		}
-
-		// Refill bucket based on elapsed time
-		now := time.Now()
-		elapsed := now.Sub(l.lastUpdate)
-		tokensToAdd := int64(elapsed.Seconds() * float64(l.rate))
-		if tokensToAdd > 0 {
-			l.bucket += tokensToAdd
-			if l.bucket > l.maxBurst {
-				l.bucket = l.maxBurst
-			}
-			l.lastUpdate = now
-		}
-
-		// Check if we have enough tokens
-		if l.bucket >= toConsume {
-			l.bucket -= toConsume
-			remaining -= toConsume
-			l.mu.Unlock()
-			continue
-		}
-
-		// Calculate wait time for needed tokens
-		needed := toConsume - l.bucket
-		waitDuration := time.Duration(float64(needed) / float64(l.rate) * float64(time.Second))
-		l.mu.Unlock()
-
-		// Wait with context awareness
-		timer := time.NewTimer(waitDuration)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-			// Continue to try consuming tokens
-		}
+	if wait <= 0 {
+		return nil
 	}
-
-	return nil
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		l.mu.Lock()
+		l.refillLocked(time.Now())
+		l.bucket += float64(n)
+		if l.bucket > float64(l.maxBurst) {
+			l.bucket = float64(l.maxBurst)
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // WaitN is an alias for Wait.
@@ -125,20 +124,9 @@ func (l *Limiter) SetRate(bytesPerSecond int64) {
 	}
 
 	// Refill bucket before changing rate
-	now := time.Now()
-	if l.rate > 0 {
-		elapsed := now.Sub(l.lastUpdate)
-		tokensToAdd := int64(elapsed.Seconds() * float64(l.rate))
-		if tokensToAdd > 0 {
-			l.bucket += tokensToAdd
-			if l.bucket > l.maxBurst {
-				l.bucket = l.maxBurst
-			}
-		}
-	}
+	l.refillLocked(time.Now())
 
 	l.rate = bytesPerSecond
-	l.lastUpdate = now
 
 	// Update maxBurst if new rate is higher
 	if bytesPerSecond > l.maxBurst && l.maxBurst > 0 {
@@ -152,4 +140,19 @@ func (l *Limiter) Rate() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.rate
+}
+
+// SendBurst returns the burst for a limiter shared by the data connections
+// of one send: 50 ms of traffic, at least 16 KiB and at most 1 MiB. A small
+// burst keeps the measured average close to the cap even over short
+// transfers; blocks larger than the burst simply wait longer.
+func SendBurst(bytesPerSecond int64) int64 {
+	b := bytesPerSecond / 20
+	if b < 16<<10 {
+		b = 16 << 10
+	}
+	if b > 1<<20 {
+		b = 1 << 20
+	}
+	return b
 }

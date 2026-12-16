@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -140,14 +141,23 @@ func TestNegotiate_PrefersTCP443OverQUIC(t *testing.T) {
 		{ProtoTCP, 80, 3},
 	}, Mux: true}
 	go srv.ServeConn(context.Background(), ctrl.Server)
-	var probed []Proto
+	// Dedicated probes run in parallel (Client.probeDedicated), so the
+	// recorder needs a lock.
+	var (
+		mu     sync.Mutex
+		probed []Proto
+	)
 	sel, err := (&Client{
 		Ctrl: ctrl.Client,
 		Probe: func(_ context.Context, c Candidate) Class {
+			mu.Lock()
 			probed = append(probed, c.Proto)
+			mu.Unlock()
 			return ClassOpen
 		},
 	}).Negotiate(context.Background(), Hello{Version: 1, ClientID: "c", Nonce: "n"})
+	mu.Lock()
+	defer mu.Unlock()
 	if err != nil || sel.Proto != ProtoTCP || sel.Port != 443 {
 		t.Fatalf("sel=%+v err=%v probed=%v", sel, err, probed)
 	}

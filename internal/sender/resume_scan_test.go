@@ -146,6 +146,10 @@ func TestStreamReader_AllHaveEmitsScanDone(t *testing.T) {
 	}
 }
 
+// Resume with --digest and no saved source hash state (state lost, or the
+// transfer began on an older version): the have-prefix is read once, hashed
+// and not sent, so the digest is a real source digest. Saved state removes
+// even that read (TestStreamReader_SavedStateSkipsPrefixRead).
 func TestStreamReader_SeekSkipsHavePrefixWithDigest(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
@@ -164,12 +168,11 @@ func TestStreamReader_SeekSkipsHavePrefixWithDigest(t *testing.T) {
 	bf := state.NewBitfield(2)
 	bf.Set(0)
 	bf.Set(1)
-	var status []string
 	var sourceDigests int
 	x := &v2xfer{
 		s: &Sender{config: Config{
 			DigestAlgos: []string{hash.AlgoSHA256},
-			OnStatus:    func(msg string) { status = append(status, msg) },
+			StateDir:    t.TempDir(),
 			OnWaitTick:  func(string) {},
 			OnDigest:    func(hash.FileDigest) { sourceDigests++ },
 		}},
@@ -183,18 +186,14 @@ func TestStreamReader_SeekSkipsHavePrefixWithDigest(t *testing.T) {
 	if err := x.streamReader(ctx, cf, 8, 4, 4, 0, "f"); err != nil {
 		t.Fatal(err)
 	}
-	if cf.n != 0 {
-		t.Fatalf("resume with have-prefix must seek, not re-read; read %d bytes", cf.n)
+	if cf.n != 8 {
+		t.Fatalf("no saved state: want the prefix read once (8 bytes), read %d", cf.n)
 	}
-	if len(x.digests) != 1 || !x.digests[0].DestOnly {
-		t.Fatalf("want dest-only digest, got %+v", x.digests)
+	if len(x.digests) != 1 || x.digests[0].DestOnly {
+		t.Fatalf("want a source digest, got %+v", x.digests)
 	}
-	if sourceDigests != 0 {
-		t.Fatalf("dest-only must not report a source digest, got %d", sourceDigests)
-	}
-	joined := strings.Join(status, "\n")
-	if !strings.Contains(joined, "skipping source re-hash") {
-		t.Fatalf("status %q", joined)
+	if sourceDigests != 1 {
+		t.Fatalf("source digests reported: %d", sourceDigests)
 	}
 }
 
@@ -260,5 +259,31 @@ func TestStreamReader_NoHaveNoScan(t *testing.T) {
 		if strings.Contains(s, "Resume scan") {
 			t.Fatalf("fresh send must not scan: %q", s)
 		}
+	}
+}
+
+// A prefix skipped in no time reports no rate and no ETA, not a huge figure,
+// and the percentage stays a plain number.
+func TestResumeScan_TickHasNoAbsurdRate(t *testing.T) {
+	var ticks []string
+	x := &v2xfer{
+		s: &Sender{config: Config{
+			OnWaitTick: func(msg string) { ticks = append(ticks, msg) },
+		}},
+		m: twoPieceManifest(),
+	}
+	scan := x.newResumeScan(8 << 30)
+	scan.minTick = 0
+	scan.note(8 << 30)
+	if len(ticks) != 1 {
+		t.Fatalf("ticks %q", ticks)
+	}
+	for _, bad := range []string{"MISSING", "NOVERB", "EXTRA", "0000"} {
+		if strings.Contains(ticks[0], bad) {
+			t.Fatalf("tick %q contains %q", ticks[0], bad)
+		}
+	}
+	if !strings.Contains(ticks[0], "(100.0%)") || !strings.Contains(ticks[0], "0.0 MB/s") || !strings.Contains(ticks[0], "ETA unknown") {
+		t.Fatalf("tick %q", ticks[0])
 	}
 }

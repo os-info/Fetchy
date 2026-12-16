@@ -640,3 +640,34 @@ func TestStatusString(t *testing.T) {
 		})
 	}
 }
+
+// The receiver's .fetchy-state (manifests, bitfields, transfers.jsonl) sits
+// next to the evidence and must not be reported as extra files.
+func TestVerifyIgnoresFetchyState(t *testing.T) {
+	tmpDir := t.TempDir()
+	content := []byte("expected content")
+	hash := createTestFile(t, filepath.Join(tmpDir, "sub", "expected.txt"), content)
+	createTestFile(t, filepath.Join(tmpDir, ".fetchy-state", "x.manifest.json"), []byte("{}"))
+	createTestFile(t, filepath.Join(tmpDir, ".fetchy-state", "transfers.jsonl"), []byte("{}\n"))
+
+	m := createTestManifest([]manifest.FileMeta{{
+		Path: "sub/expected.txt", Size: int64(len(content)), Mode: 0644, ModTime: time.Now(),
+		Chunks: []manifest.ChunkMeta{{Index: 0, Offset: 0, Size: int64(len(content)), Hash: hash}},
+	}})
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	results, err := NewVerifier(m, tmpDir).Verify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results.FilesOK != 1 {
+		t.Fatalf("FilesOK = %d, want 1", results.FilesOK)
+	}
+	for _, f := range results.ExtraFiles {
+		if f == "sub" {
+			continue
+		}
+		t.Errorf("unexpected extra file %q", f)
+	}
+}

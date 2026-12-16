@@ -10,16 +10,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/os-info/Fetchy/internal/netsplice"
 	"github.com/os-info/Fetchy/internal/pathfind"
 	"github.com/os-info/Fetchy/internal/receiver"
 )
 
 const (
-	defaultMaxConns   = 256
-	maxMaxConns       = 4096
-	dialTimeout       = 30 * time.Second
-	firstByteWait     = 30 * time.Second
-	spliceIdle        = 60 * time.Second
+	defaultMaxConns = 256
+	maxMaxConns     = 4096
+	dialTimeout     = 30 * time.Second
+	firstByteWait   = 30 * time.Second
+	// spliceIdle closes a session after this long with no byte in EITHER
+	// direction. Before, each direction had its own 60 s read deadline, so
+	// an extra data connection that only carried sender keepalives (every
+	// 120 s, one way) was cut while the transfer was still running. Like the
+	// relay it is at least 3x the sender keepalive and set explicitly, so
+	// clients of every version are covered.
+	spliceIdle        = 6 * time.Minute
 	maxSession        = 24 * time.Hour
 	defaultListenSpec = "tcp/443,tcp/80"
 )
@@ -254,25 +261,9 @@ func (r *Redirector) splice(ctx context.Context, front net.Conn) {
 		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
 		_ = tcp.SetNoDelay(true)
 	}
-	idle := r.spliceIdleTimeout()
-	_ = back.SetWriteDeadline(time.Now().Add(idle))
-	if _, err := back.Write(peek); err != nil {
-		return
-	}
-
-	until := time.Now().Add(maxSession)
-	done := make(chan struct{})
-	go func() {
-		spliceCopy(back, front, idle, until)
-		closeWrite(back)
-		close(done)
-	}()
-	spliceCopy(front, back, idle, until)
-	closeWrite(front)
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
+	// The peeked byte goes to the collector first; then both directions
+	// share one idle clock and pass half-closes on (netsplice.Run).
+	netsplice.Run(ctx.Done(), front, peek, back, nil, r.spliceIdleTimeout(), time.Now().Add(maxSession))
 }
 
 func (r *Redirector) spliceIdleTimeout() time.Duration {
@@ -280,31 +271,6 @@ func (r *Redirector) spliceIdleTimeout() time.Duration {
 		return r.idle
 	}
 	return spliceIdle
-}
-
-func spliceCopy(dst, src net.Conn, idle time.Duration, until time.Time) {
-	buf := make([]byte, 32*1024)
-	for {
-		remain := time.Until(until)
-		if remain <= 0 {
-			return
-		}
-		d := idle
-		if remain < d {
-			d = remain
-		}
-		_ = src.SetReadDeadline(time.Now().Add(d))
-		n, err := src.Read(buf)
-		if n > 0 {
-			_ = dst.SetWriteDeadline(time.Now().Add(idle))
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
 }
 
 func (r *Redirector) track(c net.Conn, add bool) {
@@ -318,12 +284,4 @@ func (r *Redirector) track(c net.Conn, add bool) {
 		return
 	}
 	delete(r.active, c)
-}
-
-func closeWrite(c net.Conn) {
-	if tcp, ok := c.(*net.TCPConn); ok {
-		_ = tcp.CloseWrite()
-		return
-	}
-	_ = c.Close()
 }

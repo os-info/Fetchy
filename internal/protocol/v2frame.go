@@ -20,6 +20,14 @@ const (
 	FrameHash     FrameType = 9
 	FrameComplete FrameType = 10
 	FrameDigest   FrameType = 11
+	// FramePieceLZ4 and FrameZero are sent only after the handshake
+	// negotiated them (see DataFeatures); a peer that did not ask for them
+	// never receives them.
+	FramePieceLZ4 FrameType = 12
+	FrameZero     FrameType = 13
+	// FrameFinalVerify is the receiver's answer to complete when the
+	// final-verify feature was negotiated (JSON FinalVerify payload).
+	FrameFinalVerify FrameType = 14
 )
 
 // MaxV2Payload is the hard cap on a v2 frame payload including the type byte.
@@ -197,4 +205,41 @@ func DecodeComplete(p []byte) (ok uint8, err error) {
 		return 0, fmt.Errorf("complete payload: want 1 byte, got %d", len(p))
 	}
 	return p[0], nil
+}
+
+// EncodePieceLZ4 encodes piece | offset | raw length | LZ4 block. rawLen is
+// the length of the block before compression; the compressed bytes take
+// the rest of the payload.
+func EncodePieceLZ4(piece, offset, rawLen uint32, compressed []byte) []byte {
+	out := make([]byte, 12+len(compressed))
+	binary.BigEndian.PutUint32(out[0:4], piece)
+	binary.BigEndian.PutUint32(out[4:8], offset)
+	binary.BigEndian.PutUint32(out[8:12], rawLen)
+	copy(out[12:], compressed)
+	return out
+}
+
+// DecodePieceLZ4 parses a compressed piece payload. It checks only the
+// framing; the caller bounds rawLen and decompresses.
+func DecodePieceLZ4(p []byte) (piece, offset, rawLen uint32, compressed []byte, err error) {
+	if len(p) < 13 {
+		return 0, 0, 0, nil, fmt.Errorf("lz4 piece payload: want at least 13 bytes, got %d", len(p))
+	}
+	piece = binary.BigEndian.Uint32(p[0:4])
+	offset = binary.BigEndian.Uint32(p[4:8])
+	rawLen = binary.BigEndian.Uint32(p[8:12])
+	return piece, offset, rawLen, p[12:], nil
+}
+
+// EncodeZero encodes piece | offset | length for a block of zero bytes.
+func EncodeZero(piece, offset, length uint32) []byte {
+	return EncodeRequest(piece, offset, length)
+}
+
+// DecodeZero parses a zero-block payload.
+func DecodeZero(p []byte) (piece, offset, length uint32, err error) {
+	if len(p) != 12 {
+		return 0, 0, 0, fmt.Errorf("zero payload: want 12 bytes, got %d", len(p))
+	}
+	return DecodeRequest(p)
 }

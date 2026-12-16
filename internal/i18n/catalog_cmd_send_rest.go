@@ -22,6 +22,7 @@ Autenticação
   Um colega entrega uma cópia do .key (mesmos bytes do coletor).
   Ver docs/HOWTO-keys.md.
   --slot ID  Slot do coletor num relé Fetchy. Não é senha. Ver docs/HOWTO-relay.md.
+  --relay-fallback HOST  Outro relé do mesmo coletor, tentado em ordem se --to falhar (repetível).
 
 Caso
   --case TAG   Opcional. Letras, dígitos, hífen, sublinhado; máx. 128.
@@ -38,7 +39,13 @@ Plano de dados
                      Não registra o PSK.
   --exclude GLOB     Só envio de diretório. Repetível.
   --chunk-size       Removido. Use --piece-size e --block-size.
-  --compress e --rate-limit são aceitos mas não aplicados no v2.
+  --rate-limit RATE  Limite para todas as conexões juntas, bytes/s,
+                     unidades binárias (512KB, 10MB; mínimo 16KB). Só emissor.
+  --compress lz4     LZ4 por bloco, só onde compensa. Desligado por padrão.
+                     Hashes sobre os bytes originais. Receptor antigo
+                     recebe blocos normais, com um aviso.
+  --skip-zero        Blocos de zeros como cabeçalho curto; o receptor
+                     grava os zeros. Desligado por padrão.
 
 Retomada
   Qualquer queda (Ctrl-C, idle, NAT, caminho) é a mesma: bytes de destino e
@@ -47,7 +54,7 @@ Retomada
   peças já presentes. Perda de caminho: até 8 reconexões.
 
   --persist mantém o send em quedas de ISP: novas tentativas com espera
-  (2s … 1h) até cada peça estar have, ou Ctrl-C. Chave errada e I/O do
+  (2s … 2m) até cada peça estar have, ou Ctrl-C. Chave errada e I/O do
   destino ainda encerram.
 
   Na retomada o remetente faz seek além do prefixo já presente e envia só
@@ -85,6 +92,7 @@ const sendLongJA = `ファイルまたはディレクトリを Fetchy 受信側�
                .key を除いた名前（acme.key → acme）。
   同僚が顧客の .key のコピーを渡します（コレクタと同じバイト）。docs/HOWTO-keys.md。
   --slot ID  リレー上のコレクタスロット。パスワードではありません。docs/HOWTO-relay.md。
+  --relay-fallback HOST  同じコレクタの予備リレー。--to に届かないとき順に試行（複数指定可）。
 
 案件タグ
   --case TAG   任意。英数字、ハイフン、アンダースコア。最大 128。
@@ -100,14 +108,16 @@ const sendLongJA = `ファイルまたはディレクトリを Fetchy 受信側�
   --log PATH         終了時の JSON 転送記録。ディレクトリ PATH は日時付きファイル。PSK は記録しません。
   --exclude GLOB     ディレクトリ送信のみ。繰り返し可。
   --chunk-size       削除済み。--piece-size と --block-size を使う。
-  --compress と --rate-limit は受け付けますが v2 では使いません。
+  --rate-limit RATE  全データ接続の合計上限。バイト/秒、2 進単位（512KB、10MB、最小 16KB）。送信側のみ。
+  --compress lz4     ブロック単位の LZ4。効果のあるブロックだけ。既定はオフ。ハッシュは元のバイトで計算。旧受信側には通常ブロックを送り、注記を表示。
+  --skip-zero        全ゼロのブロックは短いヘッダーだけ。受信側がゼロを書き込む。既定はオフ。
 
 再開
   切断（Ctrl-C、アイドル、NAT、パス）はどれも同じです。宛先バイトと
   <output>/.fetchy-state/ は残ります。同じ send を再実行（同じパス、--to、--case）。
   受信側は転送 UUID ではなくファイルで再開し、既存ピースを ACK します。パス喪失は最大 8 回再接続。
 
-  --persist は ISP 切断中も send を維持します。2秒…1時間の待ちで再ダイヤルし、
+  --persist は ISP 切断中も send を維持します。2秒…2分の待ちで再ダイヤルし、
   全ピース have か Ctrl-C まで。誤った鍵と宛先 I/O は従来どおり終了します。
 
   再開時、送信側は既存プレフィックスを seek で飛ばし、欠けたピースだけ送ります。
@@ -144,6 +154,7 @@ const sendLongKO = `파일 또는 디렉터리를 Fetchy 수신측으로 보냅�
   --key-id ID  --key-dir 수집기의 SNI 테넌트. 기본은 --key-file에서 .key를 뺀 이름.
   동료가 고객 .key 사본을 줍니다(수집기와 같은 바이트). docs/HOWTO-keys.md.
   --slot ID  릴레이의 수집기 슬롯. 암호가 아닙니다. docs/HOWTO-relay.md.
+  --relay-fallback HOST  같은 수집기의 예비 릴레이. --to에 연결할 수 없으면 순서대로 시도(반복 가능).
 
 사건 태그
   --case TAG   선택. 영숫자, 하이픈, 밑줄. 최대 128.
@@ -159,14 +170,16 @@ const sendLongKO = `파일 또는 디렉터리를 Fetchy 수신측으로 보냅�
   --log PATH         종료 시 JSON 전송 기록. 디렉터리 PATH는 타임스탬프 파일. PSK는 기록하지 않음.
   --exclude GLOB     디렉터리 전송만. 반복 가능.
   --chunk-size       제거됨. --piece-size와 --block-size 사용.
-  --compress와 --rate-limit는 받지만 v2에서는 적용되지 않습니다.
+  --rate-limit RATE  모든 데이터 연결 합계 상한. 바이트/초, 2진 단위(512KB, 10MB, 최소 16KB). 송신 측만.
+  --compress lz4     블록 단위 LZ4, 이득이 있는 블록에만. 기본값 꺼짐. 해시는 원본 바이트 기준. 구버전 수신 측은 일반 블록을 받고 안내가 출력됨.
+  --skip-zero        모두 0인 블록은 짧은 헤더만 전송; 수신 측이 0을 기록. 기본값 꺼짐.
 
 재개
   끊김(Ctrl-C, idle, NAT, 경로)은 모두 같습니다. 대상 바이트와
   <output>/.fetchy-state/ 는 남습니다. 같은 send를 다시 실행(같은 경로, --to, --case).
   수신측은 전송 UUID가 아니라 파일로 재개하고 있는 피스를 ACK합니다. 경로 손실 시 최대 8회 재연결.
 
-  --persist 는 ISP 끊김에도 send를 유지합니다. 2초…1시간 대기로 재연결하며
+  --persist 는 ISP 끊김에도 send를 유지합니다. 2초…2분 대기로 재연결하며
   모든 피스가 have이거나 Ctrl-C까지. 잘못된 키와 대상 I/O는 그대로 종료합니다.
 
   재개 시 송신측은 이미 있는 접두를 seek로 건너뛰고 빠진 피스만 보냅니다.
@@ -207,6 +220,8 @@ Autenticazione
   Vedi docs/HOWTO-keys.md.
   --slot ID  Slot del collettore su un relay Fetchy. Non è una password.
              Vedi docs/HOWTO-relay.md.
+  --relay-fallback HOST  Altro relay dello stesso collettore, provato in ordine
+             se --to non risponde (ripetibile).
 
 Pratica
   --case TAG   Opzionale. Lettere, cifre, trattino, underscore; max 128.
@@ -223,7 +238,13 @@ Piano dati
                      con timestamp. Il PSK non viene registrato.
   --exclude GLOB     Solo invio di directory. Ripetibile.
   --chunk-size       Rimosso. Usare --piece-size e --block-size.
-  --compress e --rate-limit sono accettati ma non applicati in v2.
+  --rate-limit RATE  Limite per tutte le connessioni insieme, byte/s,
+                     unità binarie (512KB, 10MB; minimo 16KB). Solo mittente.
+  --compress lz4     LZ4 per blocco, solo dove conviene. Spento per
+                     impostazione predefinita. Hash sui byte originali. Un
+                     ricevitore vecchio riceve blocchi normali, con un avviso.
+  --skip-zero        Blocchi di zeri come intestazione breve; il ricevitore
+                     scrive gli zeri. Spento per impostazione predefinita.
 
 Ripresa
   Qualsiasi interruzione (Ctrl-C, idle, NAT, percorso) è la stessa: i byte di
@@ -233,7 +254,7 @@ Ripresa
   riconnessioni.
 
   --persist tiene send durante i blackout ISP: nuovi tentativi con attesa
-  (2s … 1h) finché ogni pezzo è have, o Ctrl-C. Chiave errata e I/O dest
+  (2s … 2m) finché ogni pezzo è have, o Ctrl-C. Chiave errata e I/O dest
   escono comunque.
 
   In ripresa il mittente salta il prefisso già presente e invia solo i pezzi

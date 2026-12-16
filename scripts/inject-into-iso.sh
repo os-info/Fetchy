@@ -60,7 +60,7 @@ if [[ ! -f "$INPUT" ]]; then
     exit 1
 fi
 
-for cmd in unsquashfs mksquashfs xorriso; do
+for cmd in unsquashfs mksquashfs xorriso md5sum sha256sum; do
     if ! command -v "$cmd" &>/dev/null; then
         echo "ERROR: $cmd required. Install squashfs-tools and xorriso."
         exit 1
@@ -123,17 +123,29 @@ sudo mksquashfs "$ROOT_DIR" "$SQUASHFS" -comp xz -b 256K
 
 # Rebuild ISO
 echo "[5/5] Building output ISO..."
-xorriso -as mkisofs \
-    -iso-level 3 \
-    -full-iso9660-filenames \
-    -volid "FETCHY_LIVE" \
-    -eltorito-boot isolinux/isolinux.bin \
-    -eltorito-catalog isolinux/boot.cat \
-    -no-emul-boot -boot-load-size 4 -boot-info-table \
-    -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin 2>/dev/null || true \
-    -output "$OUTPUT" \
-    "$ISO_DIR" 2>/dev/null
+# Rebuild the ISO from the base image: same volume id, same El Torito BIOS
+# and UEFI entries, same isohybrid MBR/GPT. Only the live root (and its
+# checksum file, when the base ships one) is replaced.
+SQUASH_REL="${SQUASHFS#"$ISO_DIR"}"
+MAP_ARGS=(-map "$SQUASHFS" "$SQUASH_REL")
+if [[ -f "${SQUASHFS}.md5" ]]; then
+    SQUASH_NAME="$(basename "$SQUASHFS")"
+    sudo rm -f "${SQUASHFS}.md5"
+    (cd "$(dirname "$SQUASHFS")" && md5sum "$SQUASH_NAME") | sudo tee "${SQUASHFS}.md5" > /dev/null
+    MAP_ARGS+=(-map "${SQUASHFS}.md5" "${SQUASH_REL}.md5")
+fi
+rm -f "$OUTPUT"
+xorriso -indev "$BASE_ISO" -outdev "$OUTPUT" \
+    "${MAP_ARGS[@]}" \
+    -boot_image any replay
+if [[ ! -s "$OUTPUT" ]]; then
+    echo "ERROR: xorriso did not write $OUTPUT"
+    exit 1
+fi
+OUT_SHA256="$(sha256sum "$OUTPUT" | cut -d' ' -f1)"
+echo "$OUT_SHA256  $(basename "$OUTPUT")" > "${OUTPUT}.sha256"
 
 echo ""
 echo "=== Done ==="
 echo "Output: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"
+echo "SHA256: $OUT_SHA256 (also in ${OUTPUT}.sha256)"

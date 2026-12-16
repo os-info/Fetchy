@@ -2,6 +2,8 @@ package sender
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,8 +15,13 @@ import (
 	"github.com/os-info/Fetchy/internal/i18n"
 )
 
-// persistBackoff is the wait after N consecutive failed dials (1-based).
-// 2s, 5s, 15s, 30s, 1m, 2m, 10m, 30m, then 1h cap.
+// persistBackoffCap is the longest wait between redials. With the old 1 h cap
+// a sender could sit idle for up to an hour after the network came back; now
+// it is back within about two minutes.
+const persistBackoffCap = 2 * time.Minute
+
+// persistBackoff is the base wait after N consecutive failed dials (1-based):
+// 2s, 5s, 15s, 30s, 1m, then the 2m cap. waitPersist adds jitter.
 func persistBackoff(failN int) time.Duration {
 	if failN < 1 {
 		failN = 1
@@ -25,19 +32,44 @@ func persistBackoff(failN int) time.Duration {
 		15 * time.Second,
 		30 * time.Second,
 		time.Minute,
-		2 * time.Minute,
-		10 * time.Minute,
-		30 * time.Minute,
 	}
 	i := failN - 1
 	if i >= len(steps) {
-		return time.Hour
+		return persistBackoffCap
 	}
 	return steps[i]
 }
 
+// persistJitter takes up to 20% off d (r in [0,1)), so senders that lost the
+// same link do not all redial at the same instant. It never adds, so a wait
+// never exceeds persistBackoffCap.
+func persistJitter(d time.Duration, r float64) time.Duration {
+	if r < 0 {
+		r = 0
+	}
+	if r >= 1 {
+		r = 0.999
+	}
+	return d - time.Duration(float64(d)*0.2*r)
+}
+
+// jitterFraction returns a uniform value in [0,1) from crypto/rand (0 if the
+// read fails, which keeps the full wait).
+func jitterFraction() float64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return float64(binary.LittleEndian.Uint64(b[:])>>11) / (1 << 53)
+}
+
 func persistRetryable(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	// A receiver that hashed the dest and answered mismatch or failed has
+	// spoken: retrying the same data cannot change that.
+	if errors.Is(err, ErrVerifyMismatch) || errors.Is(err, ErrReceiverFailed) {
 		return false
 	}
 	if errors.Is(err, ErrPathFailed) || errors.Is(err, io.EOF) {
@@ -77,16 +109,22 @@ func (s *Sender) notePersistProgress() {
 	if s == nil {
 		return
 	}
+	s.persistMu.Lock()
 	s.persistFails = 0
 	s.pathRetries = 0
+	s.persistMu.Unlock()
 }
 
 func (s *Sender) waitPersist(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.persistMu.Lock()
 	s.persistFails++
-	d := persistBackoff(s.persistFails)
+	fails := s.persistFails
+	s.persistMu.Unlock()
+	d := persistJitter(persistBackoff(fails), jitterFraction())
+	s.event("redial", map[string]any{"kind": "persist", "failures": fails, "wait": d.String()})
 	if s.config.OnStatus != nil {
 		s.config.OnStatus(i18n.T(i18n.KPersistRetry, d.Round(time.Second).String()))
 	}

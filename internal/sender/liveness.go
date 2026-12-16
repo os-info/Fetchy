@@ -12,6 +12,7 @@ import (
 type connWatch struct {
 	x  *v2xfer
 	fc transport.Framer
+	id int // index in v2xfer.conns (trace and tests)
 
 	lastW  atomic.Int64
 	lastR  atomic.Int64
@@ -20,6 +21,7 @@ type connWatch struct {
 	active atomic.Bool
 	misses atomic.Int32
 	closed atomic.Bool
+	pacing atomic.Bool // writer is waiting on --rate-limit; hold the piece deadline
 }
 
 func newConnWatch(x *v2xfer, fc transport.Framer) *connWatch {
@@ -100,7 +102,7 @@ func (w *connWatch) loop(ctx context.Context) {
 				w.close()
 				return
 			}
-			if w.active.Load() && now.Sub(time.Unix(0, w.pieceT.Load())) >= deadline &&
+			if w.active.Load() && !w.pacing.Load() && now.Sub(time.Unix(0, w.pieceT.Load())) >= deadline &&
 				now.Sub(time.Unix(0, w.lastR.Load())) >= deadline {
 				w.onPieceMiss()
 			}

@@ -21,6 +21,9 @@ type Signature struct {
 	Footer    []byte // Optional: magic bytes at end of file (nil = no footer)
 	MaxSize   int64  // Maximum expected file size (for carving without footer)
 	MinSize   int64  // Minimum expected file size
+	// Sizer, if set, reads the file's own header (reader at the hit) and
+	// returns its exact size. A hit it cannot size is listed, not carved.
+	Sizer func(io.ReadSeeker) (int64, error)
 }
 
 // Hit records a carved file found during scanning.
@@ -41,6 +44,7 @@ func BuiltinSignatures() []Signature {
 			Header:    []byte("!BDN"),          // PST magic: 21 42 44 4E
 			MaxSize:   50 * 1024 * 1024 * 1024, // 50 GB
 			MinSize:   32 * 1024,               // 32 KB minimum
+			Sizer:     PSTSize,
 		},
 		{
 			Name:      "OST",
@@ -48,6 +52,7 @@ func BuiltinSignatures() []Signature {
 			Header:    []byte("!BDN"), // Same magic as PST
 			MaxSize:   50 * 1024 * 1024 * 1024,
 			MinSize:   32 * 1024,
+			Sizer:     PSTSize,
 		},
 		{
 			Name:      "EVTX",
@@ -104,7 +109,7 @@ func BuiltinSignatures() []Signature {
 			Name:      "PNG",
 			Extension: ".png",
 			Header:    []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A},
-			Footer:    []byte("IEND"),
+			Footer:    []byte("IEND\xAE\x42\x60\x82"), // IEND chunk type + its fixed CRC
 			MaxSize:   100 * 1024 * 1024,
 			MinSize:   67,
 		},
@@ -190,111 +195,110 @@ func (s *Scanner) Scan() ([]Hit, error) {
 		return nil, fmt.Errorf("no signatures configured")
 	}
 
-	// Find the longest header for overlap management
-	maxHeaderLen := 0
+	// Signatures are checked at every 512-byte sector start. span is how far
+	// past a sector start we must be able to see to test every header.
+	span := 0
 	for _, sig := range s.cfg.Signatures {
-		if len(sig.Header) > maxHeaderLen {
-			maxHeaderLen = len(sig.Header)
+		if n := int(sig.HeaderOff) + len(sig.Header); n > span {
+			span = n
 		}
 	}
-
 	bufSize := s.cfg.BufferSize
-	buf := make([]byte, bufSize+maxHeaderLen) // Extra for overlap
-	overlap := maxHeaderLen - 1
-	if overlap < 0 {
-		overlap = 0
+	if bufSize < 2*sectorSize+span {
+		bufSize = 2*sectorSize + span
 	}
+	buf := make([]byte, bufSize)
 
-	// Seek to start position
 	startPos := s.cfg.ScanStart
 	if _, err := s.reader.Seek(startPos, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("seek to start failed: %w", err)
 	}
 
-	// Sector-aligned scanning
-	diskOffset := startPos
-	var prevTail []byte
-
+	// buf[0:filled] holds bytes from absolute offset bufStart. next is the
+	// next sector start to test. Before 1.4.6 a 3-byte overlap was copied to
+	// the buffer head and the 512-byte stride was taken from there, so after
+	// the first 4 MiB every tested offset was 3 bytes off a sector boundary
+	// and no later file was found.
+	bufStart := startPos
+	filled := 0
+	next := (startPos + sectorSize - 1) / sectorSize * sectorSize
 	for {
-		if s.cfg.MaxHits > 0 && len(s.hits) >= s.cfg.MaxHits {
-			break
+		n, err := io.ReadFull(s.reader, buf[filled:])
+		filled += n
+		eof := err == io.EOF || err == io.ErrUnexpectedEOF
+		if err != nil && !eof {
+			return s.hits, fmt.Errorf("read error at offset %d: %w", bufStart+int64(filled), err)
 		}
-		if s.cfg.ScanEnd > 0 && diskOffset >= s.cfg.ScanEnd {
-			break
+		limit := bufStart + int64(filled)
+		if s.cfg.ScanEnd > 0 && s.cfg.ScanEnd < limit {
+			limit = s.cfg.ScanEnd
+			eof = true
 		}
-
-		// Copy overlap from previous read
-		readStart := 0
-		if len(prevTail) > 0 {
-			copy(buf, prevTail)
-			readStart = len(prevTail)
-		}
-
-		n, err := s.reader.Read(buf[readStart:bufSize])
-		if n == 0 {
-			if err == io.EOF {
-				break
+		for ; next < limit; next += sectorSize {
+			pos := int(next - bufStart)
+			if pos+span > filled && !eof {
+				break // need more data to test this sector
 			}
-			if err != nil {
-				return s.hits, fmt.Errorf("read error at offset %d: %w", diskOffset, err)
-			}
-		}
-
-		totalBytes := readStart + n
-
-		// Scan the buffer for signatures (sector-aligned: every 512 bytes)
-		for pos := 0; pos < totalBytes; pos += 512 {
 			for sigIdx := range s.cfg.Signatures {
 				sig := &s.cfg.Signatures[sigIdx]
 				checkPos := pos + int(sig.HeaderOff)
-				if checkPos+len(sig.Header) > totalBytes {
+				if checkPos+len(sig.Header) > filled || !matchBytes(buf[checkPos:], sig.Header) {
 					continue
 				}
-
-				if matchBytes(buf[checkPos:], sig.Header) {
-					absOffset := diskOffset - int64(readStart) + int64(pos)
-					hit := Hit{
-						Signature:  sig,
-						DiskOffset: absOffset,
-						Size:       sig.MaxSize, // Initial estimate
-					}
-
-					// Try to determine actual size
-					if sig.Footer != nil {
-						// Search for footer
-						actualSize := s.searchFooter(absOffset, sig)
-						if actualSize > 0 {
-							hit.Size = actualSize
-						}
-					}
-
-					// Carve if configured
-					if s.cfg.CarveFiles && s.cfg.OutputDir != "" {
-						outPath := s.carveFile(hit)
-						if outPath != "" {
-							hit.Recovered = true
-							hit.OutputPath = outPath
-						}
-					}
-
-					s.hits = append(s.hits, hit)
-					if s.cfg.OnHit != nil {
-						s.cfg.OnHit(hit)
-					}
+				s.addHit(next, sig)
+				if s.cfg.MaxHits > 0 && len(s.hits) >= s.cfg.MaxHits {
+					return s.hits, nil
 				}
 			}
 		}
-
-		// Save overlap for next iteration
-		if totalBytes > overlap {
-			prevTail = make([]byte, overlap)
-			copy(prevTail, buf[totalBytes-overlap:totalBytes])
+		if eof {
+			break
 		}
-
-		diskOffset += int64(n)
+		keep := int(next - bufStart)
+		if keep > filled {
+			keep = filled
+		}
+		copy(buf, buf[keep:filled])
+		filled -= keep
+		bufStart += int64(keep)
 	}
-
 	return s.hits, nil
+}
+
+const sectorSize = 512
+
+// addHit sizes and optionally carves one header match. The reader position
+// is restored so scanning continues where it was.
+func (s *Scanner) addHit(off int64, sig *Signature) {
+	hit := Hit{Signature: sig, DiskOffset: off, Size: sig.MaxSize}
+	if sig.Footer != nil {
+		if n := s.searchFooter(off, sig); n > 0 {
+			hit.Size = n
+		}
+	}
+	if sig.Sizer != nil {
+		hit.Size = 0
+		saved, _ := s.reader.Seek(0, io.SeekCurrent)
+		if _, err := s.reader.Seek(off, io.SeekStart); err == nil {
+			if n, err := sig.Sizer(s.reader); err == nil && n >= sig.MinSize && n <= sig.MaxSize {
+				hit.Size = n
+			}
+		}
+		s.reader.Seek(saved, io.SeekStart)
+	}
+	// A sized signature whose header gives no usable size is reported but
+	// not carved; carving MaxSize (50 GB for PST) from every "!BDN" would
+	// copy the rest of the volume each time.
+	if s.cfg.CarveFiles && s.cfg.OutputDir != "" && hit.Size > 0 {
+		if outPath := s.carveFile(hit); outPath != "" {
+			hit.Recovered = true
+			hit.OutputPath = outPath
+		}
+	}
+	s.hits = append(s.hits, hit)
+	if s.cfg.OnHit != nil {
+		s.cfg.OnHit(hit)
+	}
 }
 
 // searchFooter searches forward from a hit offset for the file's footer signature.
@@ -428,6 +432,12 @@ func PSTSize(reader io.ReadSeeker) (int64, error) {
 		}
 	}
 
-	// ANSI PST or fallback: can't reliably determine size from header
+	if wVer == 14 || wVer == 15 {
+		// ANSI PST: ROOT.ibFileEof at offset 168 (4 bytes, little-endian)
+		size := int64(header[168]) | int64(header[169])<<8 | int64(header[170])<<16 | int64(header[171])<<24
+		if size > 0 {
+			return size, nil
+		}
+	}
 	return 0, fmt.Errorf("cannot determine PST size from header (version %d)", wVer)
 }

@@ -24,6 +24,8 @@ Authentification
   Voir docs/HOWTO-keys.md.
   --slot ID  Slot collecteur sur un relais Fetchy (optionnel s’il n’y en a qu’un).
              Pas un mot de passe. Voir docs/HOWTO-relay.md.
+  --relay-fallback HOST  Autre relais du même collecteur, essayé dans l’ordre
+             si --to est injoignable (répétable).
 
 Dossier
   --case TAG   Optionnel. Lettres, chiffres, tiret, souligné ; max 128.
@@ -43,7 +45,13 @@ Plan de données
                      un fichier horodaté. Le PSK n’est pas journalisé.
   --exclude GLOB     Envoi de répertoire seulement. Répétable.
   --chunk-size       Retiré. Utiliser --piece-size et --block-size.
-  --compress et --rate-limit sont acceptés mais non appliqués en v2.
+  --rate-limit RATE  Plafond pour toutes les connexions ensemble, octets/s,
+                     unités binaires (512KB, 10MB ; minimum 16KB). Émetteur seul.
+  --compress lz4     LZ4 par bloc, seulement si rentable. Désactivé par
+                     défaut. Empreintes sur les octets d’origine. Un ancien
+                     récepteur reçoit des blocs normaux, avec une note.
+  --skip-zero        Blocs nuls envoyés en simple en-tête ; le récepteur
+                     écrit les zéros. Désactivé par défaut.
 
 Reprise
   Toute coupure (Ctrl-C, idle, NAT, chemin) est la même : octets destination
@@ -52,7 +60,7 @@ Reprise
   acquitte les pièces déjà présentes. Perte de chemin : jusqu’à 8 reconnexions.
 
   --persist garde send malgré les coupures FAI : nouvelles tentatives avec
-  pause (2s … 1h) jusqu’à ce que chaque pièce soit have, ou Ctrl-C. Mauvaise
+  pause (2s … 2m) jusqu’à ce que chaque pièce soit have, ou Ctrl-C. Mauvaise
   clé et I/O dest quittent quand même.
 
   À la reprise, l’émetteur saute le préfixe déjà présent et n’envoie que
@@ -94,6 +102,8 @@ Autenticación
   Véase docs/HOWTO-keys.md.
   --slot ID  Ranura del colector en un relé Fetchy. No es una contraseña.
              Véase docs/HOWTO-relay.md.
+  --relay-fallback HOST  Otro relé del mismo colector; se prueba en orden si
+             --to no responde (repetible).
 
 Caso
   --case TAG   Opcional. Letras, dígitos, guion, subrayado; máx. 128.
@@ -110,7 +120,13 @@ Plano de datos
                      con marca de tiempo. No registra el PSK.
   --exclude GLOB     Solo envío de directorio. Repetible.
   --chunk-size       Eliminado. Use --piece-size y --block-size.
-  --compress y --rate-limit se aceptan pero no se aplican en v2.
+  --rate-limit RATE  Límite para todas las conexiones juntas, bytes/s,
+                     unidades binarias (512KB, 10MB; mínimo 16KB). Solo emisor.
+  --compress lz4     LZ4 por bloque, solo donde compensa. Desactivado por
+                     defecto. Hashes sobre los bytes originales. Un receptor
+                     antiguo recibe bloques normales, con un aviso.
+  --skip-zero        Bloques de ceros como cabecera corta; el receptor
+                     escribe los ceros. Desactivado por defecto.
 
 Reanudación
   Cualquier corte (Ctrl-C, idle, NAT, ruta) es igual: los bytes de destino y
@@ -119,7 +135,7 @@ Reanudación
   y confirma las piezas que ya tiene. Pérdida de ruta: hasta 8 reconexiones.
 
   --persist mantiene send ante cortes del ISP: reintentos con espera
-  (2s … 1h) hasta que cada pieza esté have, o Ctrl-C. Clave mala e I/O
+  (2s … 2m) hasta que cada pieza esté have, o Ctrl-C. Clave mala e I/O
   de destino sí terminan.
 
   Al reanudar el emisor salta el prefijo ya presente y solo envía piezas
@@ -155,6 +171,7 @@ const sendLongZH = `向 Fetchy 接收端发送文件或目录（协议 v2）。
   --key-id ID  --key-dir 采集端的 SNI 租户。默认是 --key-file 去掉 .key 的文件名。
   同事交付该客户 .key 的副本（与采集端字节相同）。见 docs/HOWTO-keys.md。
   --slot ID  中继上的采集槽（仅一个采集端时可省略）。不是密码。见 docs/HOWTO-relay.md。
+  --relay-fallback HOST  同一采集端的备用中继，--to 不可达时按顺序尝试（可重复）。
 
 案件标签
   --case TAG   可选。字母、数字、连字符、下划线；最长 128。
@@ -170,7 +187,9 @@ const sendLongZH = `向 Fetchy 接收端发送文件或目录（协议 v2）。
   --log PATH         结束时写 JSON 传输记录。目录 PATH 会生成带时间戳的文件。不记录 PSK。
   --exclude GLOB     仅目录发送。可重复。
   --chunk-size       已移除。请用 --piece-size 和 --block-size。
-  --compress 与 --rate-limit 可写但不作用于 v2。
+  --rate-limit RATE  所有数据连接合计的上限，字节/秒，二进制单位（512KB、10MB；最低 16KB）。仅发送端。
+  --compress lz4     按块 LZ4，只在有收益的块上使用。默认关闭。哈希基于原始字节。旧接收端收到普通块，并打印提示。
+  --skip-zero        全零块只发送短头；接收端写入零。默认关闭。
 
 续传
   任何中断（Ctrl-C、空闲、NAT、路径）都一样：目标字节和

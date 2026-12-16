@@ -75,7 +75,7 @@ func DiscoverDisks() ([]DiskInfo, error) {
 		for i := range partitions {
 			partPath := "/dev/" + name + strconv.Itoa(partitions[i].Index)
 			partEnc := DetectEncryption(partPath)
-			if partEnc != "none detected" && partEnc != "" {
+			if luksDetected(partEnc) {
 				partitions[i].Encrypted = true
 				if encStatus == "none detected" {
 					encStatus = partEnc + " (partition)"

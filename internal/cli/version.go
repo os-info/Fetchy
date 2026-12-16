@@ -13,9 +13,7 @@ var versionCmd = &cobra.Command{
 	Short: versionShort,
 	Long:  versionLong,
 	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Printf("fetchy %s (commit: %s, built: %s)\n%s\n",
-			version.Version, version.GitCommit, version.BuildTime,
-			i18n.T(i18n.KBuiltBy))
+		fmt.Fprintf(cmd.OutOrStdout(), "%s\n%s\n", version.String(), i18n.T(i18n.KBuiltBy))
 	},
 }
 

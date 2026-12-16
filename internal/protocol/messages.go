@@ -23,9 +23,19 @@ const (
 	CompressionNone CompressionType = 0
 	// CompressionGzip indicates gzip compression
 	CompressionGzip CompressionType = 1
-	// CompressionLZ4 indicates LZ4 compression (reserved for future use)
+	// CompressionLZ4 is per-block LZ4 on the v2 data plane (FramePieceLZ4).
 	CompressionLZ4 CompressionType = 2
 )
+
+// DataFeatures are the optional v2 data frames a handshake can turn on.
+// The sender asks only for what its flags enable; the receiver answers
+// with what it accepts. Receivers that predate these fields leave them out
+// of the response, so the sender falls back to plain FramePiece frames.
+// The zero value adds nothing to the handshake JSON.
+type DataFeatures struct {
+	LZ4        bool // FramePieceLZ4: per-block LZ4, rides on Supported/SelectedCompression
+	ZeroBlocks bool // FrameZero: a block of zero bytes sent as a header only
+}
 
 // HandshakeRequest is sent by sender to initiate transfer
 type HandshakeRequest struct {
@@ -39,6 +49,8 @@ type HandshakeRequest struct {
 	MaxConnections       uint8             `json:"max_connections,omitempty"`
 	Op                   string            `json:"op,omitempty"`   // ""/"send" or "get"
 	Path                 string            `json:"path,omitempty"` // depot path; empty get = list
+	ZeroBlocks           bool              `json:"zero_blocks,omitempty"`
+	Features             []string          `json:"features,omitempty"` // optional protocol features offered (older receivers ignore it)
 }
 
 // HandshakeResponse is sent by receiver
@@ -54,6 +66,8 @@ type HandshakeResponse struct {
 	BlockSize            uint32            `json:"block_size,omitempty"`
 	MaxConnections       uint8             `json:"max_connections,omitempty"`
 	Listing              []DepotEntry      `json:"listing,omitempty"`
+	ZeroBlocks           bool              `json:"zero_blocks,omitempty"`
+	Features             []string          `json:"features,omitempty"` // features both sides support (absent from older receivers)
 }
 
 // DepotEntry is one locker path in a get --list response.

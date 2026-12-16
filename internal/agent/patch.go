@@ -125,6 +125,9 @@ func PatchBinary(templatePath, outputPath string, cfg PatchConfig) error {
 			return fmt.Errorf("unknown sentinel field: %s", field)
 		}
 
+		if len(value) > sentinelWidth {
+			return fmt.Errorf("%s is %d bytes; a template field holds at most %d", field, len(value), sentinelWidth)
+		}
 		sentinelBytes := []byte(sentinel)
 		idx := bytes.Index(data, sentinelBytes)
 		if idx < 0 {

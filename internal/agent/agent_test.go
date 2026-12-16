@@ -75,3 +75,11 @@ func TestAgentRunner_Modes(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileNeedsDisk(t *testing.T) {
+	for p, want := range map[string]bool{"triage": false, "memory": false, "full-disk": true, "all": true, "recover": true} {
+		if got := profileNeedsDisk(p); got != want {
+			t.Errorf("profileNeedsDisk(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

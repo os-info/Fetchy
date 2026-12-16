@@ -23,30 +23,30 @@ type Hello struct {
 	ALPNs      []string
 }
 
+// prefixConn replays the peeked ClientHello bytes, then reads the raw conn.
+// splice unwraps it (unwrapPrefix) so io.Copy sees the raw *net.TCPConn.
 type prefixConn struct {
 	net.Conn
-	r io.Reader
+	peeked []byte
 }
 
-func (c prefixConn) Read(p []byte) (int, error) { return c.r.Read(p) }
-
-func prefixNetConn(c net.Conn, peeked []byte) net.Conn {
-	return prefixConn{Conn: c, r: io.MultiReader(bytesReader(peeked), c)}
-}
-
-func bytesReader(b []byte) io.Reader {
-	return &sliceReader{b: b}
-}
-
-type sliceReader struct{ b []byte }
-
-func (s *sliceReader) Read(p []byte) (int, error) {
-	if len(s.b) == 0 {
-		return 0, io.EOF
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.peeked) > 0 {
+		n := copy(p, c.peeked)
+		c.peeked = c.peeked[n:]
+		return n, nil
 	}
-	n := copy(p, s.b)
-	s.b = s.b[n:]
-	return n, nil
+	return c.Conn.Read(p)
+}
+
+// unwrapPrefix returns the raw conn under c and the bytes c still has to
+// replay. The caller must deliver the prefix before reading raw.
+func unwrapPrefix(c net.Conn) (raw net.Conn, prefix []byte) {
+	if pc, ok := c.(*prefixConn); ok {
+		prefix, pc.peeked = pc.peeked, nil
+		return pc.Conn, prefix
+	}
+	return c, nil
 }
 
 // PeekHello reads one TLS record and returns SNI + ALPN. rest replays those bytes.
@@ -80,7 +80,7 @@ func PeekHello(c net.Conn, timeout time.Duration) (Hello, net.Conn, error) {
 		return Hello{}, nil, err
 	}
 	peeked := append(append([]byte{}, hdr...), body...)
-	return h, prefixNetConn(c, peeked), nil
+	return h, &prefixConn{Conn: c, peeked: peeked}, nil
 }
 
 func parseClientHello(body []byte) (Hello, error) {

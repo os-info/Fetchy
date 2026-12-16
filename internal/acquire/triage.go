@@ -51,21 +51,32 @@ func CollectTriage(outputPath string) (*TriageResult, error) {
 
 // CollectArtifacts gathers the specified artifacts into a gzipped tarball.
 // Missing files are logged and skipped, not treated as errors.
-func CollectArtifacts(artifacts []TriageArtifact, outputPath string) (*TriageResult, error) {
+func CollectArtifacts(artifacts []TriageArtifact, outputPath string) (res *TriageResult, err error) {
 	// SECURITY: Triage tarballs contain forensic artifacts — restrict permissions (M8).
 	f, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create output: %w", err)
 	}
-	defer f.Close()
-
 	gw := gzip.NewWriter(f)
-	defer gw.Close()
-
 	tw := tar.NewWriter(gw)
-	defer tw.Close()
 
 	result := &TriageResult{OutputPath: outputPath}
+	defer func() {
+		// Close in order and surface a failed flush instead of returning
+		// success with a truncated archive.
+		if cerr := tw.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("triage: close tar: %w", cerr)
+		}
+		if cerr := gw.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("triage: close gzip: %w", cerr)
+		}
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("triage: close output: %w", cerr)
+		}
+		if err != nil {
+			res = nil
+		}
+	}()
 
 	for _, artifact := range artifacts {
 		var paths []string
@@ -167,21 +178,42 @@ func addFileToTarNamed(tw *tar.Writer, readPath string, info os.FileInfo, header
 	}
 	header.Name = filepath.ToSlash(headerName)
 
-	if err := tw.WriteHeader(header); err != nil {
-		return err
-	}
-
+	// Open before writing the header. A tar header promises Size bytes; if
+	// the open then failed (e.g. /etc/shadow without root) the archive was
+	// left short, every later entry failed, and the .tar.gz was truncated.
 	f, err := os.Open(readPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
+	if err := tw.WriteHeader(header); err != nil {
+		return err
+	}
+
 	// SECURITY: Bound io.Copy to declared file size to prevent read amplification (M7 — MEDIUM).
-	if _, err := io.CopyN(tw, f, info.Size()); err != nil && err != io.EOF {
+	n, err := io.CopyN(tw, f, info.Size())
+	if err != nil && err != io.EOF {
 		return fmt.Errorf("copy failed: %w", err)
 	}
+	if n < info.Size() {
+		// A live file shrank between Lstat and read. Pad so the archive
+		// stays valid, and report it.
+		if _, perr := io.CopyN(tw, zeroReader{}, info.Size()-n); perr != nil {
+			return fmt.Errorf("pad short file: %w", perr)
+		}
+		return fmt.Errorf("file shrank during copy: read %d of %d bytes (zero-padded)", n, info.Size())
+	}
 	return nil
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
 }
 
 func tarHeaderName(a TriageArtifact, readMatch string) string {

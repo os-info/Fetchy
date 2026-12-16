@@ -19,6 +19,8 @@ var RootCmd = &cobra.Command{
 }
 
 func init() {
+	// --version prints the same identity line as `fetchy version`.
+	RootCmd.SetVersionTemplate(version.String() + "\n")
 	RootCmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
 		cmd.SilenceUsage = true
 		applyUILocale(cmd)
@@ -35,6 +37,6 @@ func init() {
 func Execute() {
 	if err := RootCmd.Execute(); err != nil {
 		fmt.Fprint(os.Stderr, i18n.T(i18n.KError, err))
-		os.Exit(1)
+		os.Exit(exitCodeOf(err))
 	}
 }

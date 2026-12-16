@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -30,6 +31,8 @@ type Relay struct {
 	mu     sync.Mutex
 	closed bool
 	parks  map[relaytoken.TokenID]chan net.Conn
+	hsWait time.Duration // park handshake deadline (parkHandshakeWait)
+	idle   time.Duration // session idle limit (spliceIdle); tests shorten it
 }
 
 func New(cfg Config) (*Relay, error) {
@@ -48,9 +51,11 @@ func New(cfg Config) (*Relay, error) {
 	}
 	cfg.MaxConns = n
 	return &Relay{
-		cfg:   cfg,
-		sem:   make(chan struct{}, n),
-		parks: make(map[relaytoken.TokenID]chan net.Conn),
+		cfg:    cfg,
+		sem:    make(chan struct{}, n),
+		parks:  make(map[relaytoken.TokenID]chan net.Conn),
+		hsWait: parkHandshakeWait,
+		idle:   spliceIdle,
 	}, nil
 }
 
@@ -215,7 +220,7 @@ func (r *Relay) handle(ctx context.Context, c net.Conn) {
 	}
 	defer park.Close()
 	prepareTCP(park)
-	splice(ctx.Done(), rest, park, spliceIdle)
+	splice(ctx.Done(), rest, park, r.idle)
 }
 
 func (r *Relay) handlePark(c net.Conn, h Hello) {
@@ -236,10 +241,15 @@ func (r *Relay) handlePark(c net.Conn, h Hello) {
 	}
 	cfg.NextProtos = []string{relaytoken.ALPNPark}
 	srv := tls.Server(c, cfg)
+	// PeekHello clears its read deadline on return. Without a deadline here
+	// a client that sends a park ClientHello and then stalls holds a
+	// --max-connections slot forever (slowloris on the public relay).
+	_ = c.SetDeadline(time.Now().Add(r.hsWait))
 	if err := srv.Handshake(); err != nil {
 		_ = c.Close()
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
 	r.pushPark(id, srv)
 }
 
@@ -267,14 +277,36 @@ func (r *Relay) popPark(ctx context.Context, id relaytoken.TokenID) (net.Conn, e
 	ch := r.parkChan(id)
 	t := time.NewTimer(parkWait)
 	defer t.Stop()
-	select {
-	case c := <-ch:
-		return c, nil
-	case <-t.C:
-		return nil, fmt.Errorf("relay: no parked collector for %s", id)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		select {
+		case c := <-ch:
+			// A collector can drop a parked socket (restart, uplink loss,
+			// pre-1.4.6 handshake deadline). Hand out only live ones.
+			if parkAlive(c) {
+				return c, nil
+			}
+			_ = c.Close()
+		case <-t.C:
+			return nil, fmt.Errorf("relay: no parked collector for %s", id)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
+}
+
+// parkAlive reports whether a parked collector socket is still open. The
+// collector never writes first on a park, so any byte, EOF, or error other
+// than the probe's own timeout means the socket is dead.
+func parkAlive(c net.Conn) bool {
+	_ = c.SetReadDeadline(time.Now().Add(parkProbeWait))
+	var one [1]byte
+	n, err := c.Read(one[:])
+	_ = c.SetReadDeadline(time.Time{})
+	if n > 0 {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (r *Relay) soleParkedSlot() relaytoken.TokenID {

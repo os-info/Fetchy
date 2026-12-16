@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/os-info/Fetchy/internal/chunk"
 	"github.com/os-info/Fetchy/internal/hash"
 	"github.com/os-info/Fetchy/internal/i18n"
@@ -21,9 +23,9 @@ import (
 	"github.com/os-info/Fetchy/internal/protocol"
 	"github.com/os-info/Fetchy/internal/ratelimit"
 	"github.com/os-info/Fetchy/internal/relaytoken"
+	"github.com/os-info/Fetchy/internal/state"
 	"github.com/os-info/Fetchy/internal/transport"
 	"github.com/os-info/Fetchy/internal/walker"
-	"github.com/google/uuid"
 )
 
 // ProgressCallback is called with transfer progress updates.
@@ -42,6 +44,8 @@ type Config struct {
 	Keepalive     time.Duration      // silence before a length-0 write; NewSender 0 ⇒ 120s; assign 0 after NewSender to disable
 	IdleTimeout   time.Duration      // no-frame tear-down of one conn; 0 ⇒ 180s
 	PieceDeadline time.Duration      // wait for have after a piece write; 0 ⇒ 30s
+	SendWindow    int64              // v2 bytes of tracked, unacknowledged pieces; 0 ⇒ auto (credit + BDP, ≤ 256 MiB)
+	NoProbeHint   bool               // do not ask the receiver for a probe hint (tests, A/B); probe every piece
 	Address       string             // receiver address (host or host:port)
 	ControlPort   int                // test hook: HTTPS control port; 0 ⇒ 443
 	PSK           []byte             // pre-shared key for authentication
@@ -60,6 +64,21 @@ type Config struct {
 	Slot          string           // relay collector slot; prepends ALPN fetchy-relay.<slot>
 	Exclude       []string         // glob or path-component patterns; directory send only
 	Persist       bool             // redial with backoff until complete or ctx cancel
+	Compress      bool             // ask for per-block adaptive LZ4 (sent only if the receiver agrees)
+	SkipZero      bool             // ask for zero-block frames (sent only if the receiver agrees)
+	StateDir      string           // source hash state for --digest resume; "" ⇒ <user cache>/fetchy/source-state
+	// AckTimeout bounds the wait for the receiver's final verify after
+	// complete; 0 ⇒ automatic (10 min plus the size at 50 MB/s).
+	AckTimeout time.Duration
+	// OnEvent receives custody events (connect, disconnect, redial, resume,
+	// complete_sent, verify) for the hash-chained transfer log. data never
+	// holds key material.
+	OnEvent func(event string, data map[string]any)
+
+	// RelayFallbacks are other addresses for the same collector (other
+	// relays it parks on), tried in order when Address can't be reached,
+	// on the first connect and on every --persist redial.
+	RelayFallbacks []string
 }
 
 const (
@@ -115,22 +134,48 @@ type Sender struct {
 	blockSize uint32
 	maxConns  uint8
 
+	// srcMem keeps this Send's source hash states (see srcstate.go) so a
+	// redial resumes the whole-file digest even without the state directory.
+	srcMu  sync.Mutex
+	srcMem map[string]hash.HasherState
+	// pruneOnce runs the stale source-state cleanup once per Sender.
+	pruneOnce sync.Once
+
+	// sessionID mirrors session.ID for readers on other goroutines (the
+	// OnHave hook runs on the v2 read loop); session itself belongs to the
+	// Send goroutine, which clears and replaces it on redial.
+	sessionID atomic.Pointer[string]
+
 	workersMu     sync.Mutex
 	workers       []transport.Framer
 	lastCredit    uint32
 	injectedConns []transport.Framer
+	injectedHint  *state.Bitfield // test hook: probe hint for injectedConns
+	probes        int64           // probe hashes sent (atomic; tests)
 	maxTracked    int32
 
 	pfMu         sync.Mutex
 	pf           *pathfind.Client
 	pfEP         pathfind.Endpoint
+	addrIdx      int    // index into addrs() of the address that last worked
+	activeAddr   string // address of the current session ("" = Address)
 	pfSel        pathfind.Select
 	pfNext       *pathfind.Select
 	httpsCli     transport.MuxOpener
 	manifestSent bool
+	persistMu    sync.Mutex // guards pathRetries and persistFails (reset by every v2 read loop)
 	pathRetries  int
 	persistFails int
 	persistSleep func(context.Context, time.Duration) error
+
+	features protocol.DataFeatures // granted by the last handshake
+	featNote sync.Once             // one "receiver lacks it" note per Sender
+	wire     wireStats
+	// finalVerify: the receiver negotiated the end-to-end acknowledgement.
+	finalVerify  bool
+	completeSent bool     // complete was written at least once in this Send
+	verdict      *Verdict // end-to-end result of this Send
+	attempts     int      // connection attempts in this Send (custody log)
 }
 
 // NewSender creates a new Sender with the given configuration.
@@ -200,15 +245,31 @@ func (s *Sender) Send(ctx context.Context, path string) (manifestID string, err 
 }
 
 // SendWithManifest transfers using a pre-built manifest.
-func (s *Sender) SendWithManifest(ctx context.Context, m *manifest.Manifest, basePath string) error {
+func (s *Sender) SendWithManifest(ctx context.Context, m *manifest.Manifest, basePath string) (err error) {
 	// Validate config
 	if err := s.config.Validate(); err != nil {
 		return err
 	}
 
+	s.resetSourceState()
+	s.completeSent = false
+	s.verdict = nil
+	s.attempts = 0
+	defer func() {
+		// Every piece was acknowledged and complete was sent, but no
+		// final verify answer arrived: the result is unconfirmed, which is
+		// neither success nor a known failure.
+		if err != nil && s.completeSent && s.verdict == nil {
+			s.verdict = &Verdict{Result: VerdictUnconfirmed, Reason: err.Error()}
+			s.event("verify", map[string]any{"result": VerdictUnconfirmed, "reason": err.Error()})
+			err = fmt.Errorf("%w: %w", ErrUnconfirmed, err)
+		}
+	}()
 	piece, block := handshakeSizes(s.config, m)
 	for {
+		s.attempts++
 		if err := s.connect(ctx, piece, block); err != nil {
+			s.event("connect_failed", map[string]any{"attempt": s.attempts, "reason": err.Error()})
 			if err := s.persistOrReturn(ctx, err, "sender: connection failed: %w"); err != nil {
 				return err
 			}
@@ -216,6 +277,7 @@ func (s *Sender) SendWithManifest(ctx context.Context, m *manifest.Manifest, bas
 		}
 		s.notePersistProgress()
 		s.notePeer()
+		s.noteConnectEvent()
 
 		applyV2Sizes(m, int64(s.pieceSize), int64(s.blockSize))
 		if err := m.Validate(); err != nil {
@@ -238,12 +300,36 @@ func (s *Sender) SendWithManifest(ctx context.Context, m *manifest.Manifest, bas
 			s.close()
 			return nil
 		}
+		if ctx.Err() == nil {
+			s.event("disconnect", map[string]any{
+				"attempt":       s.attempts,
+				"reason":        err.Error(),
+				"complete_sent": s.completeSent,
+			})
+		}
 		if !s.retryAfterPathLoss(ctx, err) {
 			if err := s.persistOrReturn(ctx, err, "sender: failed to send pieces: %w"); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+func (s *Sender) noteConnectEvent() {
+	if s.config.OnEvent == nil {
+		return
+	}
+	data := map[string]any{"attempt": s.attempts, "final_verify": s.finalVerify}
+	if s.conn != nil {
+		data["peer"] = peer.Format(s.conn.RemoteAddr())
+	}
+	if s.session != nil {
+		data["session"] = s.session.ID
+	}
+	if s.pf != nil {
+		data["path"] = fmt.Sprintf("%s/%d", s.pfSel.Proto, s.pfSel.Port)
+	}
+	s.event("connect", data)
 }
 
 func (s *Sender) notePeer() {
@@ -253,9 +339,55 @@ func (s *Sender) notePeer() {
 	s.config.OnPeer(peer.Format(s.conn.RemoteAddr()))
 }
 
-// connect establishes connection and performs handshake.
+// addrs is Address followed by RelayFallbacks.
+func (s *Sender) addrs() []string {
+	return append([]string{s.config.Address}, s.config.RelayFallbacks...)
+}
+
+// connect establishes connection and performs handshake. With relay
+// fallbacks it tries the address that worked last first, then the others in
+// order, so a redial after a relay drops moves to the next relay and the
+// transfer resumes there.
 func (s *Sender) connect(ctx context.Context, pieceSize, blockSize uint32) error {
-	ep, err := pathfind.ParseEndpoint(s.config.Address)
+	addrs := s.addrs()
+	if s.addrIdx >= len(addrs) {
+		s.addrIdx = 0
+	}
+	var firstErr error
+	for k := 0; k < len(addrs); k++ {
+		i := (s.addrIdx + k) % len(addrs)
+		err := s.connectTo(ctx, addrs[i], pieceSize, blockSize)
+		if err == nil {
+			if i != s.addrIdx && s.config.OnStatus != nil {
+				s.config.OnStatus(fmt.Sprintf("relay %s unreachable; connected through %s", addrs[s.addrIdx], addrs[i]))
+			}
+			s.addrIdx, s.activeAddr = i, addrs[i]
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if len(addrs) > 1 && s.config.OnStatus != nil {
+			s.config.OnStatus(fmt.Sprintf("cannot reach %s: %v", addrs[i], err))
+		}
+	}
+	return firstErr
+}
+
+// dataAddr is the address extra data connections dial: the one the
+// current session connected through.
+func (s *Sender) dataAddr() string {
+	if s.activeAddr != "" {
+		return s.activeAddr
+	}
+	return s.config.Address
+}
+
+func (s *Sender) connectTo(ctx context.Context, addr string, pieceSize, blockSize uint32) error {
+	ep, err := pathfind.ParseEndpoint(addr)
 	if err != nil {
 		return err
 	}
@@ -298,6 +430,8 @@ func (s *Sender) handshakeOn(conn transport.Framer, pieceSize, blockSize uint32)
 	}
 
 	handshaker := protocol.NewHandshaker(conn)
+	want := protocol.DataFeatures{LZ4: s.config.Compress, ZeroBlocks: s.config.SkipZero}
+	handshaker.RequestFeatures(want)
 	sessionID, acceptedPiece, acceptedBlock, maxConns, err := handshaker.ClientHandshake(uuid.New().String(), pieceSize, blockSize, uint8(clampConnections(s.config.Connections)))
 	if err != nil {
 		conn.Close()
@@ -308,7 +442,11 @@ func (s *Sender) handshakeOn(conn transport.Framer, pieceSize, blockSize uint32)
 	s.pieceSize = acceptedPiece
 	s.blockSize = acceptedBlock
 	s.maxConns = maxConns
+	s.features = handshaker.Features()
+	s.noteMissingFeatures(want)
+	s.finalVerify = handshaker.Negotiated(protocol.FeatureFinalVerify)
 	s.session = protocol.NewSession(sessionID, "", conn)
+	s.sessionID.Store(&sessionID)
 	return nil
 }
 
@@ -478,18 +616,24 @@ func (s *Sender) retryAfterPathLoss(ctx context.Context, err error) bool {
 	}
 	if s.canReroute() {
 		s.closeData()
+		s.event("redial", map[string]any{"kind": "reroute", "reason": err.Error()})
 		if s.config.OnStatus != nil {
 			s.config.OnStatus(i18n.T(i18n.KPathLost))
 		}
 		return true
 	}
+	s.persistMu.Lock()
 	if s.pathRetries >= maxPathRetries && !s.config.Persist {
+		s.persistMu.Unlock()
 		s.closeData()
 		return false
 	}
 	s.pathRetries++
+	retry := s.pathRetries
+	s.persistMu.Unlock()
 	s.close()
 	s.manifestSent = false
+	s.event("redial", map[string]any{"kind": "path", "retry": retry, "reason": err.Error()})
 	if s.config.OnStatus != nil {
 		s.config.OnStatus(i18n.T(i18n.KReconnect))
 	}
@@ -501,14 +645,14 @@ func (s *Sender) dialData(ctx context.Context) (transport.Framer, error) {
 		return s.dialSelected(ctx, s.pfEP, s.pfSel)
 	}
 	if s.config.Slot == "" {
-		return transport.ConnectSNI(s.config.Address, s.config.PSK, s.config.KeyID)
+		return transport.ConnectSNI(s.dataAddr(), s.config.PSK, s.config.KeyID)
 	}
 	d := transport.TCPDialer{
 		PSK:        s.config.PSK,
 		ServerName: s.config.KeyID,
 		NextProtos: s.relayALPNs(transport.ALPNFetchy),
 	}
-	return d.Dial(ctx, s.config.Address)
+	return d.Dial(ctx, s.dataAddr())
 }
 
 // sendManifest sends the manifest and receives resume state.
@@ -519,7 +663,11 @@ func (s *Sender) sendManifest(m *manifest.Manifest) (map[protocol.ChunkID]bool, 
 	}
 
 	// Metadata-only JSON: hashes travel as v2 hash frames.
-	manifestJSON, err := m.WireCopy().ToJSON()
+	wire := m.WireCopy()
+	// Say up front that digests will follow, so the receiver can refuse to
+	// finalize if they never arrive (a dropped connection before complete).
+	wire.DigestAlgos = append([]string(nil), s.config.DigestAlgos...)
+	manifestJSON, err := wire.ToJSON()
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize manifest: %w", err)
 	}
@@ -561,6 +709,7 @@ func (s *Sender) SendFromReader(ctx context.Context, reader io.Reader, fileName 
 	})
 	s.applyCase(m)
 
+	s.resetSourceState()
 	piece, block := handshakeSizes(s.config, m)
 	for {
 		if err := s.connect(ctx, piece, block); err != nil {
@@ -634,6 +783,7 @@ func (s *Sender) SendOn(ctx context.Context, conn transport.Framer, sessionID st
 	}
 	s.conn = conn
 	s.session = protocol.NewSession(sessionID, "", conn)
+	s.sessionID.Store(&sessionID)
 	s.pieceSize = piece
 	s.blockSize = block
 	s.maxConns = 1
@@ -691,6 +841,10 @@ func (s *Sender) buildManifest(path string, info os.FileInfo) (*manifest.Manifes
 			if err != nil {
 				return err
 			}
+			// Wire paths use '/' on every OS. A Windows sender used to put
+			// '\' on the wire, and a Linux/macOS receiver then wrote
+			// "sub\note.txt" as one file name instead of sub/note.txt.
+			relPath = filepath.ToSlash(relPath)
 
 			// Skip root
 			if relPath == "." {

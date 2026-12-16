@@ -19,15 +19,42 @@ func TestPersistBackoff_Schedule(t *testing.T) {
 		30 * time.Second,
 		time.Minute,
 		2 * time.Minute,
-		10 * time.Minute,
-		30 * time.Minute,
-		time.Hour,
-		time.Hour,
+		2 * time.Minute,
+		2 * time.Minute,
 	}
 	for i, d := range want {
 		got := persistBackoff(i + 1)
 		if got != d {
 			t.Fatalf("fail %d: backoff=%s want %s", i+1, got, d)
+		}
+	}
+}
+
+func TestPersistBackoff_CappedAtTwoMinutes(t *testing.T) {
+	for n := 1; n <= 1000; n++ {
+		if d := persistBackoff(n); d > persistBackoffCap {
+			t.Fatalf("fail %d: backoff=%s above cap %s", n, d, persistBackoffCap)
+		}
+	}
+	if persistBackoffCap < time.Minute || persistBackoffCap > 2*time.Minute {
+		t.Fatalf("cap %s outside 60-120s", persistBackoffCap)
+	}
+}
+
+func TestPersistJitter_WithinEightyToHundredPercent(t *testing.T) {
+	d := persistBackoffCap
+	for _, r := range []float64{-1, 0, 0.25, 0.5, 0.999, 1, 2} {
+		got := persistJitter(d, r)
+		if got > d || got < d*8/10 {
+			t.Fatalf("r=%v: jitter(%s)=%s outside [80%%,100%%]", r, d, got)
+		}
+	}
+	if persistJitter(d, 0) != d {
+		t.Fatal("r=0 must keep the full wait")
+	}
+	for i := 0; i < 1000; i++ {
+		if f := jitterFraction(); f < 0 || f >= 1 {
+			t.Fatalf("jitterFraction=%v outside [0,1)", f)
 		}
 	}
 }
@@ -99,7 +126,7 @@ func TestWaitPersist_StatusAndBackoffThenReset(t *testing.T) {
 	if err := s.waitPersist(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(waits) != 2 || waits[0] != 2*time.Second || waits[1] != 5*time.Second {
+	if len(waits) != 2 || !jitteredFrom(waits[0], 2*time.Second) || !jitteredFrom(waits[1], 5*time.Second) {
 		t.Fatalf("waits=%v", waits)
 	}
 	if len(status) != 2 || !strings.Contains(status[0], "retry in") {
@@ -109,9 +136,14 @@ func TestWaitPersist_StatusAndBackoffThenReset(t *testing.T) {
 	if err := s.waitPersist(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if waits[2] != 2*time.Second {
+	if !jitteredFrom(waits[2], 2*time.Second) {
 		t.Fatalf("after progress backoff should reset, got %s", waits[2])
 	}
+}
+
+// jitteredFrom reports whether got is base with persistJitter applied.
+func jitteredFrom(got, base time.Duration) bool {
+	return got <= base && got >= base*8/10
 }
 
 func TestWaitPersist_HonorsCancel(t *testing.T) {

@@ -104,14 +104,19 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("pre-flight failed: %w", err)
 	}
 
-	// Step 2: Discover disks
-	r.logger.Println("Discovering disks...")
-	diskPath, err := r.discoverDisk(ctx)
-	if err != nil {
-		r.phoneDiag("disk_discovery_failed", err)
-		return fmt.Errorf("disk discovery failed: %w", err)
+	// Step 2: Discover disks (triage and memory do not image a disk, so a
+	// host where disk enumeration fails can still send them).
+	var diskPath string
+	if profileNeedsDisk(r.config.Profile) {
+		r.logger.Println("Discovering disks...")
+		var err error
+		diskPath, err = r.discoverDisk(ctx)
+		if err != nil {
+			r.phoneDiag("disk_discovery_failed", err)
+			return fmt.Errorf("disk discovery failed: %w", err)
+		}
+		r.logger.Printf("Selected disk: %s", diskPath)
 	}
-	r.logger.Printf("Selected disk: %s", diskPath)
 
 	// Step 3: Execute acquisition profile
 	r.logger.Printf("Starting acquisition (profile=%s, format=%s)...", r.config.Profile, r.config.Format)
@@ -123,6 +128,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	elapsed := time.Since(startTime)
 	r.logger.Printf("Agent complete in %s", elapsed.Round(time.Second))
 	return nil
+}
+
+func profileNeedsDisk(profile string) bool {
+	switch acquire.Profile(profile) {
+	case acquire.ProfileTriage, acquire.ProfileMemory:
+		return false
+	}
+	return true
 }
 
 // preflight runs system checks (privilege, network, disk access)

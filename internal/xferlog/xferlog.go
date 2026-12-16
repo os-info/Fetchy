@@ -25,10 +25,10 @@ const (
 	RoleSender   = "sender"
 	RoleReceiver = "receiver"
 
-	StatusStarted      = "started"
-	StatusComplete     = "complete"
-	StatusInterrupted  = "interrupted"
-	StatusFailed       = "failed"
+	StatusStarted     = "started"
+	StatusComplete    = "complete"
+	StatusInterrupted = "interrupted"
+	StatusFailed      = "failed"
 
 	StateDirName = ".fetchy-state"
 	JSONLName    = "transfers.jsonl"
@@ -69,14 +69,28 @@ type Record struct {
 	DestPath   string `json:"dest_path,omitempty"`
 	Peer       string `json:"peer,omitempty"`
 
-	Files      []FileEntry `json:"files,omitempty"`
-	FilesCount int         `json:"files_count"`
-	TotalBytes int64       `json:"total_bytes"`
-	HavePieces int         `json:"have_pieces,omitempty"`
-	TotalPieces int        `json:"total_pieces,omitempty"`
+	Files       []FileEntry `json:"files,omitempty"`
+	FilesCount  int         `json:"files_count"`
+	TotalBytes  int64       `json:"total_bytes"`
+	HavePieces  int         `json:"have_pieces,omitempty"`
+	TotalPieces int         `json:"total_pieces,omitempty"`
 
 	SourceDigests []hash.FileDigest `json:"source_digests,omitempty"`
 	DestDigests   []hash.FileDigest `json:"dest_digests,omitempty"`
+
+	// End-to-end completion result (P6): verified, mismatch, failed, or
+	// unconfirmed (sender only: no answer from the receiver).
+	VerifyResult string `json:"verify_result,omitempty"`
+	// FinalHash is the receiver's final hash over the dest digests (or the
+	// piece hashes when no digests were announced).
+	FinalHash string `json:"final_hash,omitempty"`
+	// ReceiverLogHead is the receiver's custody log head as reported in its
+	// final verify answer (sender only).
+	ReceiverLogHead string `json:"receiver_log_head,omitempty"`
+	// CustodyLog and CustodyHead name this side's hash-chained event log and
+	// the hash of its last record when this summary was written (P10).
+	CustodyLog  string `json:"custody_log,omitempty"`
+	CustodyHead string `json:"custody_head,omitempty"`
 
 	started time.Time `json:"-"`
 }
@@ -89,7 +103,7 @@ func New(role string) *Record {
 		Role:       role,
 		Tool:       "fetchy",
 		Version:    version.Version,
-		GitCommit:  version.GitCommit,
+		GitCommit:  version.Commit,
 		StartedUTC: now.Format(time.RFC3339),
 		Status:     StatusStarted,
 		started:    now,

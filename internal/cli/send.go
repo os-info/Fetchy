@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -10,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/os-info/Fetchy/internal/compress"
+	"github.com/os-info/Fetchy/internal/custody"
 	"github.com/os-info/Fetchy/internal/hash"
 	"github.com/os-info/Fetchy/internal/i18n"
 	"github.com/os-info/Fetchy/internal/manifest"
@@ -35,19 +39,24 @@ var sendCmd = &cobra.Command{
 }
 
 var (
-	sendTo         string
-	sendKey        string
-	sendKeyFile    string
-	sendChunkSize  int
-	sendNoProgress bool
-	sendRateLimit  string
-	sendCompress   string
-	sendDigest     string
-	sendCase       string
-	sendKeyID      string
-	sendSlot       string
-	sendLog        string
-	sendExclude    []string
+	sendTo               string
+	sendKey              string
+	sendKeyFile          string
+	sendChunkSize        int
+	sendNoProgress       bool
+	sendRateLimit        string
+	sendCompress         string
+	sendSkipZero         bool
+	sendDigest           string
+	sendCase             string
+	sendKeyID            string
+	sendSlot             string
+	sendFallbacks        []string
+	sendLog              string
+	sendCustodyLog       string
+	sendAckTimeout       time.Duration
+	sendAllowUnconfirmed bool
+	sendExclude          []string
 )
 
 func init() {
@@ -57,13 +66,18 @@ func init() {
 	sendCmd.Flags().IntVar(&sendChunkSize, "chunk-size", 64, "Removed; use --piece-size and --block-size")
 	_ = sendCmd.Flags().MarkHidden("chunk-size")
 	sendCmd.Flags().BoolVar(&sendNoProgress, "no-progress", false, "Disable the progress bar")
-	sendCmd.Flags().StringVarP(&sendRateLimit, "rate-limit", "r", "", "Accepted but unused on v2 (e.g. 10MB, 1GB)")
-	sendCmd.Flags().StringVarP(&sendCompress, "compress", "c", "auto", "Accepted but unused on v2 (auto, gzip, none)")
+	sendCmd.Flags().StringVarP(&sendRateLimit, "rate-limit", "r", "", "Cap on the sum of all data connections, bytes/s, binary units (e.g. 512KB, 10MB; min 16KB)")
+	sendCmd.Flags().StringVarP(&sendCompress, "compress", "c", "none", "Per-block LZ4 where it pays: lz4 (or auto, on) or none; needs receiver support")
+	sendCmd.Flags().BoolVar(&sendSkipZero, "skip-zero", false, "Send all-zero blocks as a header; the receiver writes the zeros (needs receiver support)")
 	sendCmd.Flags().StringVar(&sendDigest, "digest", "", "Whole-file hash after transfer: sha256, sha3-256, or both")
 	sendCmd.Flags().StringVar(&sendCase, "case", "", "Tag on the manifest; receiver writes <output>/<case>/ (not a password)")
 	sendCmd.Flags().StringVar(&sendKeyID, "key-id", "", "SNI tenant id (default: basename of --key-file without .key)")
 	sendCmd.Flags().StringVar(&sendSlot, "slot", "", "Relay collector slot (ALPN fetchy-relay.<slot>)")
+	sendCmd.Flags().StringArrayVar(&sendFallbacks, "relay-fallback", nil, "Another relay the collector parks on; tried in order when --to cannot be reached, also on --persist redials (repeatable)")
 	sendCmd.Flags().StringVar(&sendLog, "log", "", "Write a JSON transfer record (file, or directory for a timestamped name)")
+	sendCmd.Flags().StringVar(&sendCustodyLog, "custody-log", "", "Append hash-chained custody events to this JSONL file (default with --log: <log>.custody.jsonl)")
+	sendCmd.Flags().DurationVar(&sendAckTimeout, "ack-timeout", 0, "Longest wait for the receiver's final verify after the last piece (0 = 10m plus size at 50 MB/s)")
+	sendCmd.Flags().BoolVar(&sendAllowUnconfirmed, "allow-unconfirmed", false, "Exit 0, not 4, when an older receiver cannot confirm the final hash (still warns)")
 	sendCmd.Flags().StringArrayVar(&sendExclude, "exclude", nil, "Skip matching paths in a directory send (glob or name; repeatable; quote globs)")
 	registerTransferFlags(sendCmd)
 
@@ -83,6 +97,7 @@ func runSend(cmd *cobra.Command, args []string) error {
 		}
 		return fmt.Errorf("failed to access path: %w", err)
 	}
+	noteKernelBuffers(os.Stderr)
 
 	// Load PSK
 	psk, err := loadPSK(sendKey, sendKeyFile)
@@ -96,16 +111,17 @@ func runSend(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// Parse rate limit if specified
+	// Parse rate limit if specified. One limiter is shared by every data
+	// connection of the send, so the cap is on their sum.
 	var limiter *ratelimit.Limiter
 	if sendRateLimit != "" {
-		bytesPerSecond, err := parseByteSize(sendRateLimit)
+		bytesPerSecond, err := parseRate(sendRateLimit)
 		if err != nil {
 			return fmt.Errorf("invalid rate limit: %w", err)
 		}
-		limiter = ratelimit.NewLimiter(bytesPerSecond, 0)
+		limiter = ratelimit.NewLimiter(bytesPerSecond, ratelimit.SendBurst(bytesPerSecond))
 		if !sendNoProgress {
-			fmt.Printf("Rate limit: %s/s\n", sendRateLimit)
+			fmt.Printf("Rate limit: %s/s (all connections together)\n", formatBytes(bytesPerSecond))
 		}
 	} else {
 		limiter = ratelimit.Unlimited()
@@ -116,8 +132,11 @@ func runSend(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid compression setting: %w", err)
 	}
+	if strings.EqualFold(strings.TrimSpace(sendCompress), "gzip") {
+		fmt.Fprintln(os.Stderr, "fetchy: note: gzip is not available on v2; using adaptive lz4")
+	}
 	if !sendNoProgress && compressionType != compress.None {
-		fmt.Printf("Compression: %s\n", compressionType)
+		fmt.Printf("Compression: %s (per block, only where it pays)\n", compressionType)
 	}
 
 	opts, err := transferOptsFromFlags(cmd)
@@ -162,6 +181,58 @@ func runSend(cmd *cobra.Command, args []string) error {
 		rec.FilesCount = 1
 	}
 
+	// Summary record path and the hash-chained custody log (P10).
+	logPath := ""
+	if sendLog != "" {
+		lp, lerr := xferlog.ResolveLogPath(sendLog)
+		if lerr != nil {
+			fmt.Fprintf(os.Stderr, "fetchy: warning: log path: %v\n", lerr)
+		} else {
+			logPath = lp
+		}
+	}
+	custodyPath := sendCustodyLog
+	if custodyPath == "" && logPath != "" {
+		custodyPath = strings.TrimSuffix(logPath, filepath.Ext(logPath)) + ".custody.jsonl"
+	}
+	var clog *custody.Log
+	if custodyPath != "" {
+		clog, err = custody.Open(custodyPath, xferlog.RoleSender)
+		if err != nil {
+			return fmt.Errorf("custody log: %w", err)
+		}
+		defer func() { _ = clog.Close() }()
+	}
+	var transferID string
+	logEvent := func(event string, data map[string]any) {
+		if clog == nil {
+			return
+		}
+		if err := clog.Append(event, transferID, "", data); err != nil {
+			fmt.Fprintf(os.Stderr, "fetchy: warning: custody log: %v\n", err)
+		}
+	}
+	startData := map[string]any{
+		"source":      path,
+		"to":          sendTo,
+		"total_bytes": rec.TotalBytes,
+		"user":        rec.User,
+		"host":        rec.Hostname,
+		"platform":    rec.Platform,
+		"command":     rec.Command,
+		"version":     rec.Version,
+	}
+	if caseTag != "" {
+		startData["case"] = caseTag
+	}
+	if keyID != "" {
+		startData["key_id"] = keyID
+	}
+	if len(digestAlgos) > 0 {
+		startData["digest_algos"] = digestAlgos
+	}
+	logEvent(custody.EventStart, startData)
+
 	// Create sender config
 	config := sender.Config{
 		Address:     sendTo,
@@ -178,19 +249,25 @@ func runSend(cmd *cobra.Command, args []string) error {
 		OnDigest: func(d hash.FileDigest) {
 			rec.SourceDigests = append(rec.SourceDigests, d)
 			fmt.Println(hash.FormatLine("source", d))
+			logEvent(custody.EventFileHash, map[string]any{"path": d.Path, "side": "source", "bytes": d.Bytes, "algos": d.Algos})
 		},
+		OnEvent:    logEvent,
+		AckTimeout: sendAckTimeout,
 		OnPeer: func(p string) {
 			fmt.Print(i18n.T(i18n.KConnected, p))
 		},
 		OnStatus: func(msg string) {
-			fmt.Printf("\r\033[K%s\n", i18n.T(msg))
+			writeStatusLine(os.Stdout, msg)
 		},
 		OnWaitTick: func(msg string) {
-			fmt.Printf("\r\033[K%s", i18n.T(msg))
+			writeTickLine(os.Stdout, msg)
 		},
 		Keepalive: opts.Keepalive,
 		Persist:   opts.Persist,
+		Compress:  compressionType == compress.LZ4,
+		SkipZero:  sendSkipZero,
 	}
+	config.RelayFallbacks = sendFallbacks
 
 	// Set up progress tracking
 	var progress *ProgressBar
@@ -241,6 +318,7 @@ func runSend(cmd *cobra.Command, args []string) error {
 
 	// Send the file/directory
 	manifestID, err := s.Send(ctx, path)
+	transferID = manifestID
 	rec.TransferID = manifestID
 	status := xferlog.StatusComplete
 	errMsg := ""
@@ -252,25 +330,82 @@ func runSend(cmd *cobra.Command, args []string) error {
 			status = xferlog.StatusFailed
 		}
 	}
+	verdict := s.Verdict()
+	if verdict != nil {
+		rec.VerifyResult = verdict.Result
+		if verdict.Final != nil {
+			rec.FinalHash = verdict.Final.FinalHash
+			rec.ReceiverLogHead = verdict.Final.LogHead
+		}
+	}
+	endData := map[string]any{"status": status}
+	if errMsg != "" {
+		endData["error"] = errMsg
+	}
+	if verdict != nil {
+		endData["verify_result"] = verdict.Result
+	}
+	logEvent(custody.EventEnd, endData)
+	if clog != nil {
+		rec.CustodyLog = clog.Path()
+		rec.CustodyHead = clog.Head()
+	}
 	xferlog.Finish(rec, status, errMsg)
-	if sendLog != "" {
-		logPath, lerr := xferlog.ResolveLogPath(sendLog)
-		if lerr != nil {
-			fmt.Fprintf(os.Stderr, "fetchy: warning: log path: %v\n", lerr)
-		} else if werr := xferlog.WriteJSON(logPath, rec); werr != nil {
+	if logPath != "" {
+		if werr := xferlog.WriteJSON(logPath, rec); werr != nil {
 			fmt.Fprintf(os.Stderr, "fetchy: warning: write log: %v\n", werr)
 		} else if !sendNoProgress {
 			fmt.Print(i18n.T(i18n.KTransferLog, logPath))
 		}
 	}
+	if clog != nil {
+		fmt.Printf("Custody log: %s (head %s)\n", clog.Path(), clog.Head())
+	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", i18n.T(i18n.KTransferFailed), err)
+		code := ExitFailure
+		switch {
+		case errors.Is(err, sender.ErrVerifyMismatch):
+			code = ExitMismatch
+		case errors.Is(err, sender.ErrUnconfirmed):
+			code = ExitUnconfirmed
+		}
+		return withExitCode(code, fmt.Errorf("%s: %w", i18n.T(i18n.KTransferFailed), err))
 	}
 
 	// Print summary
 	progress.Finish()
+	if raw, sent := s.WireStats(); !sendNoProgress && raw > 0 && sent != raw {
+		fmt.Printf("Data on the wire: %s for %s of blocks (%.0f%%)\n", formatBytes(sent), formatBytes(raw), 100*float64(sent)/float64(raw))
+	}
 	fmt.Print(i18n.T(i18n.KXferID, manifestID))
+	return reportVerdict(verdict, sendAllowUnconfirmed)
+}
 
+// reportVerdict prints the end-to-end completion result of a successful
+// send and maps an unconfirmed one to ExitUnconfirmed unless allowed.
+func reportVerdict(v *sender.Verdict, allowUnconfirmed bool) error {
+	if v == nil {
+		return nil
+	}
+	switch v.Result {
+	case sender.VerdictVerified:
+		line := "Final verify: VERIFIED by the receiver"
+		if v.Final != nil && v.Final.FinalHash != "" {
+			line += fmt.Sprintf(" (final hash %s, %s", v.Final.FinalHash, v.Final.FinalHashKind)
+			if v.HashCompared {
+				line += ", matches sender"
+			}
+			line += ")"
+		}
+		fmt.Println(line)
+		return nil
+	case sender.VerdictUnconfirmed:
+		fmt.Fprintf(os.Stderr, "fetchy: WARNING: transfer UNCONFIRMED: %s\n", v.Reason)
+		if allowUnconfirmed {
+			return nil
+		}
+		return withExitCode(ExitUnconfirmed, fmt.Errorf("transfer unconfirmed: %s (use --allow-unconfirmed to exit 0 with an older receiver)", v.Reason))
+	}
 	return nil
 }
 
@@ -406,20 +541,51 @@ func parseByteSize(s string) (int64, error) {
 	return int64(value * multiplier), nil
 }
 
-// parseCompression parses the compression flag value.
-// Returns the compression type to use.
+// minRateLimit is the lowest --rate-limit accepted. Below it a single
+// 1 MiB block would take over a minute, close to the idle timeouts.
+const minRateLimit = 16 << 10
+
+// parseRate parses --rate-limit: a byte size per second in binary units
+// (10MB = 10 MiB/s), with an optional "/s" suffix.
+func parseRate(s string) (int64, error) {
+	t := strings.TrimSpace(s)
+	if len(t) > 2 && strings.EqualFold(t[len(t)-2:], "/s") {
+		t = t[:len(t)-2]
+	}
+	n, err := parseByteSize(t)
+	if err != nil {
+		return 0, err
+	}
+	if n < minRateLimit {
+		return 0, fmt.Errorf("%s is below the minimum of 16KB/s", s)
+	}
+	return n, nil
+}
+
+// parseCompression parses the --compress value. Compression is off unless
+// asked for; every "on" value means adaptive per-block LZ4 (gzip, which the
+// flag accepted before v2 applied it, is kept as an alias).
 func parseCompression(s string) (compress.Type, error) {
-	switch strings.ToLower(s) {
-	case "auto", "":
-		// Auto mode: compression will be determined per-file based on content
-		return compress.None, nil
-	case "gzip":
-		return compress.Gzip, nil
-	case "lz4":
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "lz4", "auto", "on", "gzip":
 		return compress.LZ4, nil
-	case "none", "off", "disabled":
+	case "none", "off", "disabled", "":
 		return compress.None, nil
 	default:
-		return compress.None, fmt.Errorf("unknown compression type: %s (valid: auto, gzip, lz4, none)", s)
+		return compress.None, fmt.Errorf("unknown compression type: %s (valid: lz4, auto, none)", s)
 	}
+}
+
+// writeStatusLine prints a status message the sender already translated and
+// formatted. It must not go through i18n.T again: that treats the text as a
+// format string, so a literal percent sign in it (a progress percentage)
+// printed as "%!(NOVERB)" or "(MISSING)".
+func writeStatusLine(w io.Writer, msg string) {
+	_, _ = fmt.Fprintf(w, "\r\033[K%s\n", msg)
+}
+
+// writeTickLine is writeStatusLine for an in-place heartbeat: no newline, so
+// the next one overwrites it.
+func writeTickLine(w io.Writer, msg string) {
+	_, _ = fmt.Fprintf(w, "\r\033[K%s", msg)
 }

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/os-info/Fetchy/internal/transport"
 	"github.com/google/uuid"
+	"github.com/os-info/Fetchy/internal/transport"
 )
 
 const (
@@ -68,7 +68,18 @@ type Handshaker struct {
 	pendingAccept *HandshakeResponse
 	pieceSize     uint32
 	blockSize     uint32
+	wantFeatures  DataFeatures // client: asked for in the next ClientHandshake
+	features      DataFeatures // negotiated (both sides)
+	offer         []string     // features this side offers; see SetFeatures
+	peerFeatures  []string     // features negotiated with the peer
 }
+
+// RequestFeatures makes the next ClientHandshake ask for optional data
+// frames. Without it the request carries no feature fields.
+func (h *Handshaker) RequestFeatures(f DataFeatures) { h.wantFeatures = f }
+
+// Features returns the data frames agreed by the last handshake.
+func (h *Handshaker) Features() DataFeatures { return h.features }
 
 // MaxConnections returns the accepted max_connections from the last successful
 // ServerHandshake (default 4).
@@ -81,8 +92,19 @@ func (h *Handshaker) MaxConnections() uint8 {
 
 // NewHandshaker creates a new Handshaker for the given connection
 func NewHandshaker(conn transport.Framer) *Handshaker {
-	return &Handshaker{conn: conn}
+	return &Handshaker{conn: conn, offer: append([]string(nil), SupportedFeatures...)}
 }
+
+// SetFeatures replaces the features this side offers (nil offers none, which
+// makes this side look like an older build to the peer).
+func (h *Handshaker) SetFeatures(f []string) { h.offer = append([]string(nil), f...) }
+
+// PeerFeatures returns the features negotiated in the last handshake: on the
+// client, what the server answered; on the server, what both sides offer.
+func (h *Handshaker) PeerFeatures() []string { return append([]string(nil), h.peerFeatures...) }
+
+// Negotiated reports whether feature f was agreed in the last handshake.
+func (h *Handshaker) Negotiated(f string) bool { return HasFeature(h.peerFeatures, f) }
 
 // SetGet marks the next ClientHandshake as a depot pull. Empty path lists.
 func (h *Handshaker) SetGet(path string) {
@@ -131,7 +153,12 @@ func (h *Handshaker) ClientHandshake(clientID string, pieceSize, blockSize uint3
 		MaxConnections:  maxConns,
 		Op:              h.op,
 		Path:            h.path,
+		Features:        h.offer,
 	}
+	if h.wantFeatures.LZ4 {
+		req.SupportedCompression = []CompressionType{CompressionLZ4}
+	}
+	req.ZeroBlocks = h.wantFeatures.ZeroBlocks
 
 	if err := h.sendMessage(MsgHandshakeRequest, req); err != nil {
 		return "", 0, 0, 0, fmt.Errorf("failed to send handshake request: %w", err)
@@ -164,6 +191,14 @@ func (h *Handshaker) ClientHandshake(clientID string, pieceSize, blockSize uint3
 	}
 
 	h.listing = resp.Listing
+	// Only what was asked for and granted; a peer cannot switch on a
+	// frame the sender did not request.
+	h.features = DataFeatures{
+		LZ4:        h.wantFeatures.LZ4 && resp.SelectedCompression == CompressionLZ4,
+		ZeroBlocks: h.wantFeatures.ZeroBlocks && resp.ZeroBlocks,
+	}
+	// Only keep features this side offered: a server cannot opt us in.
+	h.peerFeatures = intersectFeatures(h.offer, resp.Features)
 	return resp.SessionID, resp.PieceSize, resp.BlockSize, resp.MaxConnections, nil
 }
 
@@ -273,6 +308,15 @@ func (h *Handshaker) finishServerHandshake(msg *Message) (clientID string, sessi
 		return "", "", fmt.Errorf("failed to generate server nonce: %w", err)
 	}
 
+	// Optional data frames: grant what the client asked for and this
+	// build understands. Nothing asked, nothing added to the response.
+	h.features = DataFeatures{ZeroBlocks: req.ZeroBlocks}
+	for _, c := range req.SupportedCompression {
+		if c == CompressionLZ4 {
+			h.features.LZ4 = true
+		}
+	}
+
 	// Send handshake response
 	resp := &HandshakeResponse{
 		ProtocolVersion: ProtocolVersion,
@@ -282,6 +326,15 @@ func (h *Handshaker) finishServerHandshake(msg *Message) (clientID string, sessi
 		PieceSize:       pieceSize,
 		BlockSize:       blockSize,
 		MaxConnections:  maxConns,
+		ZeroBlocks:      h.features.ZeroBlocks,
+	}
+	if h.features.LZ4 {
+		resp.SupportedCompression = []CompressionType{CompressionLZ4}
+		resp.SelectedCompression = CompressionLZ4
+	}
+	h.peerFeatures = intersectFeatures(h.offer, req.Features)
+	if len(h.peerFeatures) > 0 {
+		resp.Features = append([]string(nil), h.peerFeatures...)
 	}
 	h.pendingAccept = resp
 	if h.holdResponse {

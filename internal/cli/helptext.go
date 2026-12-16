@@ -20,6 +20,7 @@ const (
 	redirectShort = "Splice front TCP ports to a backend collector (no PSK)"
 	relayShort    = "Public rendezvous both NAT'd sides dial out to (no customer PSK)"
 	versionShort  = "Print version, git commit, and build time"
+	docsShort     = i18n.DocsShortEN
 )
 
 var sendLong = i18n.SendLongEN
@@ -71,10 +72,12 @@ Relay (double NAT)
   When this collector cannot be dialed, reverse-connect to a public
   fetchy relay instead of binding 80/443:
     --relay HOST         Relay hostname (or host:port). Exclusive with
-                         --port and --listen.
+                         --port and --listen. Comma-separate several
+                         relays to park on each (failover).
     --token-file PATH    Labeled token from fetchy tokengen. Not a PSK.
     --slot ID            Optional; default is the token filename stem.
-  Senders use --to RELAY_HOST --slot ID and the customer --key-file.
+  Senders use --to RELAY_HOST --slot ID and the customer --key-file,
+  and --relay-fallback OTHER_RELAY for each further relay.
   The relay never gets a *.key. See docs/HOWTO-relay.md.
 
 Authentication
@@ -101,8 +104,7 @@ Enrolling a customer
 Output and resume
   Files go to --output, or --output/<case>/ when the sender set --case.
   Resume cache and the final manifest:
-    <that-dir>/.fetchy-state/<manifest-id>.bitfield
-    <that-dir>/.fetchy-state/<manifest-id>.sidecar.json
+    <that-dir>/.fetchy-state/<resume-key>.journal   # finished pieces
     <that-dir>/.fetchy-state/<manifest-id>.manifest.json
     <that-dir>/.fetchy-state/transfers.jsonl   # always-on transfer records
   --depot DIR      Read-only tool locker on this same listener. Enables
@@ -341,5 +343,13 @@ const versionLong = `Print the version string, git commit, and UTC build time.
 
 Also prints that Fetchy is built by osinfo.com and licensed Apache-2.0.
 
-Release archives from Gitea set these via ldflags. A local make build
+Release archives set these via ldflags. A local make build
 does the same from the current checkout.`
+
+// docs help is translated (internal/i18n/catalog_cmd_docs.go); the manual
+// it shows is English only.
+const docsLong = i18n.DocsLongEN
+
+const docsExample = `  fetchy docs keys
+  fetchy docs --html fetchy-manual.html
+  fetchy docs --man ./man && man ./man/fetchy-send.1`

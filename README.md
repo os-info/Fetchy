@@ -6,12 +6,12 @@ Built by [osinfo.com](https://osinfo.com). Free software under the [Apache Licen
 
 Fetchy moves multi-terabyte datasets across networks where a single dropped TCP stream would otherwise restart from byte zero. It is built for remote forensic image collection and OS image distribution: TLS 1.3 with a pre-shared key, binary piece/block transfer, and resume that reconstructs progress from disk.
 
-Current release: **1.4.4**.
+Latest release: **v1.4.6**. The version is the git tag: `fetchy version` prints it.
 
 ## Key Features
 
 - **TB-scale files**: Pieces and blocks, not 64 MiB JSON chunks
-- **Resilient transfers**: Interrupt and resume; completed pieces whose hashes still match are not resent. File resume seeks past the have-prefix (even with `--digest`); dest is hashed when the transfer completes
+- **Resilient transfers**: Interrupt and resume; completed pieces whose hashes still match are not resent. File resume seeks past the have-prefix (even with `--digest`, whose source hash continues from saved state); dest is hashed once when the transfer completes and compared with the source digest
 - **Stay awake**: `send` / `acquire` / `get` and generated agents hold idle OS sleep until they exit (`--allow-sleep` to opt out)
 - **Persist**: `send --persist` redials with backoff through ISP drops until every piece is on dest (Ctrl-C still cancels)
 - **Parallel connections**: Default four TLS streams on the same path
@@ -21,7 +21,8 @@ Current release: **1.4.4**.
 - **Relay**: `fetchy relay` for double NAT — both sides dial out; tokens are not customer keys (`docs/HOWTO-relay.md`)
 - **Tool locker**: `receive --depot` plus `fetchy get` (dials out, works through a redirector)
 - **Remote collection**: `acquire --disk` raw image (and `--profile triage`); `generate-agent` embeds a collector
-- **Custody logs**: sender `--log`; receiver always writes `.fetchy-state/transfers.jsonl`
+- **Custody logs**: sender `--log`; receiver always writes `.fetchy-state/transfers.jsonl` and a hash-chained `custody.jsonl` (`fetchy log verify`)
+- **End-to-end confirmation**: `send` exits 0 only after the receiver confirms the final hash (3 = mismatch, 4 = unconfirmed)
 - **Secure by default**: TLS 1.3 and PSK authentication
 
 ## Typical Use Cases
@@ -139,7 +140,7 @@ fetchy acquire --disk /dev/sda --to collect.example.com --key-file mykey.txt --c
 fetchy acquire --profile triage --output triage.tar.gz --case 2026-001
 ```
 
-`--profile` is `full-disk` (default), `triage` (live artifacts; Windows uses VSS for locked hives), `memory` (Linux experimental only), or `all` (memory if Linux, then triage, then disk). Fetchy detects BitLocker/FileVault/LUKS; it does not unlock them. A field live ISO is later — any small bootable Linux, not a released artifact yet.
+`--profile` is `full-disk` (default), `triage` (live artifacts; Windows uses VSS for locked hives), `memory` (Linux experimental only), or `all` (memory if Linux, then triage, then disk). Fetchy detects BitLocker/FileVault/LUKS; it does not unlock them. A field live ISO is not a released artifact yet. `make iso` builds one from antiX-23-net (BIOS and UEFI boot, console login root/root, then run `fetchy acquire`); see docs/USAGE.md.
 
 ### Resume
 
@@ -177,6 +178,8 @@ Copyright 2026 OSINFO (https://osinfo.com). Licensed under the Apache License, V
 
 ## Tests
 
+Building from source (and `generate-agent`, which runs `go build` on the operator machine) needs Go 1.27.5 or newer. Any Go 1.21+ fetches it automatically from the `go` line in `go.mod` unless `GOTOOLCHAIN=local` is set.
+
 ```bash
 make test              # unit tests
 make test-integration  # e2e (build tag integration, 180s)
@@ -187,7 +190,15 @@ make test-all          # unit + integration + race
 
 ## Documentation
 
-- [Usage Guide](docs/USAGE.md) — commands and examples
-- [Customer keys](docs/HOWTO-keys.md) — one key per customer
-- [Relay (double NAT)](docs/HOWTO-relay.md) — when neither side can be dialed
-- [Architecture & Security](docs/README.md) — protocol and security overview
+The guides below marked *built in* ship inside the program for offline
+reading: `fetchy docs` lists them, `fetchy docs <topic>` reads one,
+`fetchy docs --html fetchy-manual.html` writes them as one printable HTML
+manual (save as PDF from the browser), and `fetchy docs --man DIR` writes man
+pages for every command. The manual is English; command help
+(`fetchy <command> --help`) follows `--lang`.
+
+- [Usage Guide](docs/USAGE.md) (built in: `usage`) — commands, flags, resume, acquire, agents
+- [Customer keys](docs/HOWTO-keys.md) (built in: `keys`) — enroll / rotate / revoke on `--key-dir`
+- [Relay (double NAT)](docs/HOWTO-relay.md) (built in: `relay`) — `tokengen`, `relay`, `receive --relay`, `--slot`
+- [Tuning for long-distance links](docs/tuning.md) (built in: `tuning`) — kernel buffers, recommended values, operational defaults
+- [Architecture & Security](docs/README.md) — protocol overview and security

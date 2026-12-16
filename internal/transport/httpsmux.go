@@ -1,5 +1,12 @@
 package transport
 
+// x/net v0.59 marks http2.Server/Transport/ClientConn deprecated in favour of
+// net/http's built-in HTTP/2 (Go 1.26). This mux drives HTTP/2 directly on an
+// already-negotiated *tls.Conn (ServeConn / NewClientConn on a given conn),
+// which net/http does not offer as a drop-in; the x/net types remain supported
+// and receive security fixes. Migration is a separate change.
+//lint:file-ignore SA1019 x/net/http2 conn-level API is intentional; see comment above
+
 import (
 	"bufio"
 	"context"
@@ -519,6 +526,7 @@ func (s *HTTPSControlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, err := pr.Read(buf)
 		if n > 0 {
+			// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- opaque tunnel bytes for the HTTPS mux, never rendered as HTML
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				pw.CloseWithError(werr)
 				return

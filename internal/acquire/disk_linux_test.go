@@ -86,3 +86,17 @@ func TestLinuxDiskReader_ReadFakeDevice(t *testing.T) {
 		t.Errorf("read %d bytes, want %d", totalRead, len(data))
 	}
 }
+
+func TestLuksDetected(t *testing.T) {
+	for status, want := range map[string]bool{
+		"LUKS encrypted":        true,
+		"none detected":         false,
+		"unknown (cannot open)": false,
+		"unknown (cannot read)": false,
+		"":                      false,
+	} {
+		if got := luksDetected(status); got != want {
+			t.Errorf("luksDetected(%q) = %v, want %v", status, got, want)
+		}
+	}
+}

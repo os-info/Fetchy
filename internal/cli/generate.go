@@ -85,7 +85,7 @@ func init() {
 	generateCmd.Flags().String("examiner", "", "Embedded examiner name")
 	generateCmd.Flags().String("org", "", "Embedded organization")
 	generateCmd.Flags().String("notes", "", "Embedded notes")
-	generateCmd.Flags().String("format", "raw", "Embedded local format: raw, split, e01, aff4")
+	generateCmd.Flags().String("format", "raw", "Embedded local format: raw, split, aff4")
 	generateCmd.Flags().String("phone-home", "", "HTTPS URL for diagnostic reports")
 	generateCmd.Flags().Bool("phone-home-include-case", false, "Include case number in phone-home reports")
 	generateCmd.Flags().StringP("output", "o", "", "Output binary path")

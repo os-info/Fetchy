@@ -460,7 +460,8 @@ func TestDeadline_HaveResetsMisses(t *testing.T) {
 }
 
 func TestSendPieces_FourPiecesWindowed(t *testing.T) {
-	// sendPieces streams at most two unsealed pieces; a 4-piece file must finish.
+	// With a two-piece send window, sendPieces tracks at most two pieces; a
+	// 4-piece file must finish.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -485,6 +486,7 @@ func TestSendPieces_FourPiecesWindowed(t *testing.T) {
 		Connections:   1,
 		PieceSize:     4096,
 		BlockSize:     1024,
+		SendWindow:    2 * 4096,
 	})
 	s.config.Keepalive = 0
 	s.injectedConns = []transport.Framer{a}

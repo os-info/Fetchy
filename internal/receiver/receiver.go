@@ -60,8 +60,17 @@ type Config struct {
 	DepotRoot      string              // optional tool locker; enables op=get
 	// OnDepotSend pulls one file on an already-handshaken conn (CLI wires sender).
 	OnDepotSend func(ctx context.Context, conn transport.Framer, sessionID string, piece, block uint32, absPath string) error
-	Relay       string           // host or host:port of fetchy relay; exclusive with Listen/ListenAddr
+	Relay       string           // host or host:port of fetchy relay, or several comma-separated (parks on each); exclusive with Listen/ListenAddr
 	RelayToken  relaytoken.Token // required when Relay is set
+	// DisableFinalVerify makes the receiver behave like a build without the
+	// end-to-end completion acknowledgement: it does not offer the
+	// final-verify feature and never answers complete. Compatibility tests
+	// use it to stand in for an older receiver.
+	DisableFinalVerify bool
+	// RunningHash hashes large dest files while they arrive so the final
+	// dest digest needs no full re-read when every piece landed in order
+	// this session (see runhash.go). Off by default.
+	RunningHash bool
 }
 
 // Validation errors
@@ -186,7 +195,13 @@ type Receiver struct {
 	sessions map[[16]byte]*v2Session
 	controls int // live HTTPS pathfind control sessions
 	tlsCfg   *tls.Config
-	sem      chan struct{} // shared accept cap: data, control, QUIC, --once
+	handlers sync.WaitGroup // connection handlers started by Start; see WaitHandlers
+	sem      chan struct{}  // shared accept cap: data, control, QUIC, --once
+
+	// finalMu guards finalLocks: one finalize per output dir and transfer
+	// (see lockFinalize).
+	finalMu    sync.Mutex
+	finalLocks map[string]*sync.Mutex
 }
 
 func (r *Receiver) serverTLS() (*tls.Config, error) {
@@ -280,6 +295,11 @@ func (r *Receiver) Addr() string {
 
 // BoundSummary lists ports that actually bound, e.g. "tcp/9443" or "tcp/443,udp/443".
 func (r *Receiver) BoundSummary() string {
+	if r.config.Relay != "" {
+		// Relay mode dials out and binds no local port; the pathfind
+		// profile still lists the defaults, which read as if 443/80 were open.
+		return "relay (no local ports)"
+	}
 	if r.pf != nil && len(r.pf.Bound) > 0 {
 		parts := make([]string, 0, len(r.pf.Bound))
 		for _, c := range r.pf.Bound {
@@ -445,13 +465,28 @@ func (r *Receiver) bindProfile() error {
 }
 
 func (r *Receiver) bindRelay() error {
-	park, err := relay.NewParkListener(relay.ParkConfig{
+	base := relay.ParkConfig{
 		Relay:   r.config.Relay,
 		Token:   r.config.RelayToken,
 		MaxPark: r.config.maxConns(),
-	})
-	if err != nil {
-		return err
+	}
+	var park net.Listener
+	if relays := relay.SplitRelays(r.config.Relay); len(relays) > 1 {
+		// Park on every relay; a sender can come in through any of them.
+		mp, err := relay.NewMultiParkListener(relays, base)
+		if err != nil {
+			return err
+		}
+		park = mp
+	} else {
+		if len(relays) == 1 {
+			base.Relay = relays[0]
+		}
+		p, err := relay.NewParkListener(base)
+		if err != nil {
+			return err
+		}
+		park = p
 	}
 	cfg, err := r.serverTLS()
 	if err != nil {
@@ -551,6 +586,10 @@ func (r *Receiver) Start(ctx context.Context) error {
 	}
 
 	r.mux = true
+	// Accept does not watch ctx; close the listener so Ctrl-C / SIGTERM
+	// stops an idle --port receiver instead of leaving it blocked.
+	stop := context.AfterFunc(ctx, func() { r.listener.Close() })
+	defer stop()
 
 	for {
 		select {
@@ -577,7 +616,9 @@ func (r *Receiver) Start(ctx context.Context) error {
 		}
 
 		// Handle connection in goroutine
+		r.handlers.Add(1)
 		go func(c transport.Framer) {
+			defer r.handlers.Done()
 			defer r.releaseConn()
 			if err := r.handleConnection(ctx, c); err != nil {
 				// Log error - in production this would use a proper logger
@@ -586,6 +627,15 @@ func (r *Receiver) Start(ctx context.Context) error {
 		}(conn)
 	}
 }
+
+// WaitHandlers blocks until every connection handler that Start launched, and
+// the session read loops they started, have returned (AcceptOne counts the
+// read loops too). That includes a final
+// hash or finalize still running after the context ended. Call it after Start
+// returned; Start does not wait itself, so a shutdown never stalls behind a
+// long hash. Tests use it so nothing writes into their temp dir while it is
+// removed.
+func (r *Receiver) WaitHandlers() { r.handlers.Wait() }
 
 // ReceiveOne accepts a single transfer then stops.
 func (r *Receiver) ReceiveOne(ctx context.Context) error {
@@ -604,8 +654,13 @@ func (r *Receiver) ReceiveOne(ctx context.Context) error {
 		return ErrNotListening
 	}
 
+	stop := context.AfterFunc(ctx, func() { r.listener.Close() })
+	defer stop()
 	conn, err := r.listener.Accept()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("receiver: failed to accept connection: %w", err)
 	}
 	defer conn.Close()
@@ -859,6 +914,9 @@ func (r *Receiver) dispatchFirstFrom(ctx context.Context, conn transport.Framer,
 
 	handshaker := protocol.NewHandshaker(conn)
 	handshaker.HoldResponse()
+	if r.config.DisableFinalVerify {
+		handshaker.SetFeatures(nil)
+	}
 	clientID, sessionID, err := handshaker.ServerHandshakeFrom(first)
 	if err != nil {
 		return fmt.Errorf("handshake failed: %w", err)
@@ -905,7 +963,7 @@ func (r *Receiver) dispatchFirstFrom(ctx context.Context, conn transport.Framer,
 		r.config.OnStart(peer.Format(conn.RemoteAddr()), m.ID, authID, m.Case, files, m.TotalSize)
 	}
 
-	return r.receiveV2(ctx, conn, sessionID, maxConns, m, writer, authID)
+	return r.receiveV2(ctx, conn, sessionID, maxConns, handshaker.Features(), m, writer, authID)
 }
 
 // ReceiveManifest is the exported control-path manifest read (getter).
@@ -926,7 +984,7 @@ func (r *Receiver) ReceiveOn(ctx context.Context, conn transport.Framer, session
 	if err := writer.CreateDirectories(); err != nil {
 		return err
 	}
-	return r.receiveV2(ctx, conn, sessionID, maxConns, m, writer, "")
+	return r.receiveV2(ctx, conn, sessionID, maxConns, protocol.DataFeatures{}, m, writer, "")
 }
 
 // receiveManifest receives and validates the manifest from sender.

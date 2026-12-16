@@ -265,6 +265,7 @@ func TestV2Loopback_InterruptKeepsStore(t *testing.T) {
 		PieceSize:   pieceSize,
 		BlockSize:   16 << 10,
 		Connections: 1,
+		SendWindow:  2 * pieceSize, // in flight at the first have: the transfer stays incomplete
 		OnHave: func(uint32) {
 			cancelOnce.Do(sendCancel)
 		},
@@ -286,9 +287,9 @@ func TestV2Loopback_InterruptKeepsStore(t *testing.T) {
 	keyM := manifest.NewManifest()
 	keyM.PieceSize = pieceSize
 	keyM.AddFile(manifest.FileMeta{Path: "f.bin", Size: info0.Size()})
-	bfPath := filepath.Join(dstDir, ".fetchy-state", state.ResumeKey(keyM)+".bitfield")
+	bfPath := filepath.Join(dstDir, ".fetchy-state", state.ResumeKey(keyM)+".journal")
 	if _, err := os.Stat(bfPath); err != nil {
-		t.Fatalf("expected resume bitfield at %s: %v", bfPath, err)
+		t.Fatalf("expected resume journal at %s: %v", bfPath, err)
 	}
 
 	recv2, recv2Cancel, errCh2 := startLoopbackReceiver(t, dstDir, psk)
@@ -348,7 +349,11 @@ func TestV2Loopback_InterruptKeepsStore(t *testing.T) {
 	}
 }
 
-func TestV2Loopback_ResumeDigestHashesDestOnly(t *testing.T) {
+// The first send had no --digest, so there is no saved source hash state:
+// the resume with --digest reads the have-prefix once (hash only) and the
+// receiver compares a real source digest. It used to send a dest-only
+// digest and nothing was compared.
+func TestV2Loopback_ResumeDigestWithoutStateHashesSource(t *testing.T) {
 	psk := bytes.Repeat([]byte("k"), 32)
 	srcDir, dstDir := t.TempDir(), t.TempDir()
 	pieceSize := int64(256 << 10)
@@ -365,7 +370,8 @@ func TestV2Loopback_ResumeDigestHashesDestOnly(t *testing.T) {
 	var cancelOnce sync.Once
 	s := NewSender(Config{
 		Address: recv.Addr(), PSK: psk, PieceSize: pieceSize, BlockSize: 16 << 10, Connections: 1,
-		OnHave: func(uint32) { cancelOnce.Do(sendCancel) },
+		SendWindow: 2 * pieceSize, // in flight at the first have: the transfer stays incomplete
+		OnHave:     func(uint32) { cancelOnce.Do(sendCancel) },
 	})
 	if _, err := s.Send(sendCtx, src); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first send: %v", err)
@@ -374,14 +380,17 @@ func TestV2Loopback_ResumeDigestHashesDestOnly(t *testing.T) {
 		t.Fatal("expected incomplete")
 	}
 
-	var dest hash.FileDigest
+	var dest, source hash.FileDigest
 	recv2 := receiver.NewReceiver(receiver.Config{
 		ListenAddr: "127.0.0.1:0",
 		OutputDir:  dstDir,
 		PSK:        psk,
 		OnDigest: func(role string, d hash.FileDigest) {
-			if role == "dest" {
+			switch role {
+			case "dest":
 				dest = d
+			case "source":
+				source = d
 			}
 		},
 	})
@@ -393,11 +402,9 @@ func TestV2Loopback_ResumeDigestHashesDestOnly(t *testing.T) {
 	errCh2 := make(chan error, 1)
 	go func() { errCh2 <- recv2.AcceptOne(ctx2) }()
 
-	var skipStatus string
 	s2 := NewSender(Config{
 		Address: recv2.Addr(), PSK: psk, PieceSize: pieceSize, BlockSize: 16 << 10, Connections: 1,
-		DigestAlgos: []string{hash.AlgoSHA256},
-		OnStatus:    func(msg string) { skipStatus += msg + "\n" },
+		DigestAlgos: []string{hash.AlgoSHA256}, StateDir: t.TempDir(),
 	})
 	if _, err := s2.Send(ctx2, src); err != nil {
 		t.Fatalf("resume send: %v", err)
@@ -405,12 +412,12 @@ func TestV2Loopback_ResumeDigestHashesDestOnly(t *testing.T) {
 	if err := <-errCh2; err != nil {
 		t.Fatalf("resume recv: %v", err)
 	}
-	if !strings.Contains(skipStatus, "skipping source re-hash") {
-		t.Fatalf("status %q", skipStatus)
-	}
 	sum := sha256.Sum256(payload)
 	if dest.Algos[hash.AlgoSHA256] != hex.EncodeToString(sum[:]) {
 		t.Fatalf("dest digest %v want %s", dest.Algos, hex.EncodeToString(sum[:]))
+	}
+	if source.DestOnly || source.Algos[hash.AlgoSHA256] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("source digest %+v want %s", source, hex.EncodeToString(sum[:]))
 	}
 	got, err := os.ReadFile(filepath.Join(dstDir, "f.bin"))
 	if err != nil || !bytes.Equal(got, payload) {
@@ -440,6 +447,7 @@ func TestV2Loopback_SidecarDeleteSkipsMatchingPieces(t *testing.T) {
 		PieceSize:   pieceSize,
 		BlockSize:   16 << 10,
 		Connections: 1,
+		SendWindow:  2 * pieceSize, // in flight at the first have: the transfer stays incomplete
 		OnHave: func(uint32) {
 			cancelOnce.Do(sendCancel)
 		},
@@ -538,7 +546,7 @@ func TestV2Loopback_ResumeFillsOverlayHashes(t *testing.T) {
 	psk := bytes.Repeat([]byte("k"), 32)
 	srcDir, dstDir := t.TempDir(), t.TempDir()
 	pieceSize := int64(256 << 10)
-	payload := bytes.Repeat([]byte("wxyz"), int(pieceSize)) // 4 pieces
+	payload := bytes.Repeat([]byte("wxyz"), 2*int(pieceSize)) // 8 pieces
 	src := filepath.Join(srcDir, "f.bin")
 	if err := os.WriteFile(src, payload, 0600); err != nil {
 		t.Fatal(err)
@@ -558,6 +566,9 @@ func TestV2Loopback_ResumeFillsOverlayHashes(t *testing.T) {
 		PieceSize:   pieceSize,
 		BlockSize:   16 << 10,
 		Connections: 1,
+		// Two pieces in flight, so cancelling after the second have
+		// leaves the transfer incomplete.
+		SendWindow: 2 * pieceSize,
 		OnHave: func(uint32) {
 			if haves.Add(1) >= 2 {
 				cancelOnce.Do(sendCancel)
@@ -626,8 +637,8 @@ func TestV2Loopback_ResumeFillsOverlayHashes(t *testing.T) {
 		t.Fatalf("files=%d", len(final.Files))
 	}
 	zeros := strings.Repeat("0", 64)
-	if len(final.Files[0].Pieces) != 4 {
-		t.Fatalf("pieces=%d, want 4", len(final.Files[0].Pieces))
+	if len(final.Files[0].Pieces) != 8 {
+		t.Fatalf("pieces=%d, want 8", len(final.Files[0].Pieces))
 	}
 	for i, h := range final.Files[0].Pieces {
 		if len(h) != 64 {
@@ -642,12 +653,19 @@ func TestV2Loopback_ResumeFillsOverlayHashes(t *testing.T) {
 	}
 }
 
-func startLoopbackReceiverStart(t *testing.T, outputDir string, psk []byte) (*receiver.Receiver, context.CancelFunc, <-chan error) {
+// startLoopbackReceiverStart runs a Start() receiver. The returned channel is
+// closed when the receiver has finished a transfer: finalized it and written
+// its state. A test must wait for it before returning, or the receiver is
+// still writing into the test's temp dir when the dir is removed.
+func startLoopbackReceiverStart(t *testing.T, outputDir string, psk []byte) (*receiver.Receiver, context.CancelFunc, <-chan error, <-chan struct{}) {
 	t.Helper()
+	completed := make(chan struct{})
+	var once sync.Once
 	recv := receiver.NewReceiver(receiver.Config{
 		ListenAddr: "127.0.0.1:0",
 		OutputDir:  outputDir,
 		PSK:        psk,
+		OnComplete: func(string, int64) { once.Do(func() { close(completed) }) },
 	})
 	if err := recv.Listen(); err != nil {
 		t.Fatal(err)
@@ -655,7 +673,7 @@ func startLoopbackReceiverStart(t *testing.T, outputDir string, psk []byte) (*re
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	errCh := make(chan error, 1)
 	go func() { errCh <- recv.Start(ctx) }()
-	return recv, cancel, errCh
+	return recv, cancel, errCh, completed
 }
 
 func TestV2Loopback_StartFourConns(t *testing.T) {
@@ -668,7 +686,7 @@ func TestV2Loopback_StartFourConns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recv, cancel, errCh := startLoopbackReceiverStart(t, dstDir, psk)
+	recv, cancel, errCh, completed := startLoopbackReceiverStart(t, dstDir, psk)
 	defer recv.Close()
 	defer cancel()
 
@@ -684,12 +702,17 @@ func TestV2Loopback_StartFourConns(t *testing.T) {
 	if _, err := s.Send(ctx, src); err != nil {
 		t.Fatal(err)
 	}
-	if s.LastCredit() != 16<<20 {
-		t.Fatalf("credit=%d, want 16MiB (4MiB × 4)", s.LastCredit())
+	if s.LastCredit() != 64<<20 {
+		t.Fatalf("credit=%d, want 64MiB (16MiB × 4)", s.LastCredit())
 	}
 	got, err := os.ReadFile(filepath.Join(dstDir, "f.bin"))
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("Start() four-conn mismatch err=%v len(got)=%d", err, len(got))
+	}
+	select {
+	case <-completed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receiver never finished the transfer")
 	}
 	_ = errCh
 	cancel()

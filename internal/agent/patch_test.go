@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -159,5 +160,38 @@ func TestLdflagsForTemplate(t *testing.T) {
 		if !bytes.Contains([]byte(ldflags), []byte(prefix)) {
 			t.Errorf("ldflags missing sentinel prefix for %q", field)
 		}
+	}
+}
+
+// A patched template stores NUL-padded fields; the agent must read the
+// value, not the padding. Before 1.4.6 every --patch agent failed with
+// "invalid port in \"host:port\x00\x00...\"".
+func TestGetEmbeddedConfig_TrimsPatchPadding(t *testing.T) {
+	saveS, saveM := embeddedServerAddr, embeddedMode
+	defer func() { embeddedServerAddr, embeddedMode = saveS, saveM }()
+	embeddedServerAddr = string(padValue("collect.example:9443"))
+	embeddedMode = string(padValue(""))
+	cfg := GetEmbeddedConfig()
+	if cfg.ServerAddr != "collect.example:9443" {
+		t.Fatalf("ServerAddr = %q", cfg.ServerAddr)
+	}
+	if cfg.Mode != "" {
+		t.Fatalf("Mode = %q, want empty", cfg.Mode)
+	}
+}
+
+func TestPatchBinary_RefusesOverlongValue(t *testing.T) {
+	dir := t.TempDir()
+	tpl := filepath.Join(dir, "tpl")
+	var data []byte
+	for _, s := range Sentinels {
+		data = append(data, s...)
+	}
+	if err := os.WriteFile(tpl, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := PatchBinary(tpl, filepath.Join(dir, "out"), PatchConfig{ServerAddr: "h:1", Notes: strings.Repeat("n", sentinelWidth+1)})
+	if err == nil {
+		t.Fatal("expected error for notes longer than the template field")
 	}
 }

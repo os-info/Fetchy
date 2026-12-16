@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/go-pdf/fpdf"
 	"github.com/os-info/Fetchy/internal/hash"
 	"github.com/os-info/Fetchy/pkg/version"
-	"github.com/go-pdf/fpdf"
 )
 
 // AcquisitionReport is the chain of custody record
@@ -22,6 +22,7 @@ type AcquisitionReport struct {
 	BadSectors   []BadSector     `json:"bad_sectors,omitempty"`
 	Errors       []string        `json:"errors,omitempty"`
 	ToolVersion  string          `json:"tool_version"`
+	ToolCommit   string          `json:"tool_commit,omitempty"`
 
 	// Convenience fields used during building
 	StartTime time.Time `json:"start_time"`
@@ -53,6 +54,7 @@ func NewReport(ci CaseInfo) *AcquisitionReport {
 	return &AcquisitionReport{
 		CaseInfo:    ci,
 		ToolVersion: version.Version,
+		ToolCommit:  version.Commit,
 	}
 }
 

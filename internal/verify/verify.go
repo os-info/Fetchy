@@ -105,7 +105,7 @@ func (v *Verifier) VerifyWithProgress(cb ProgressCallback) (*Results, error) {
 	// Build a map of expected files for detecting extra files
 	expectedFiles := make(map[string]bool)
 	for _, f := range v.manifest.Files {
-		expectedFiles[f.Path] = true
+		expectedFiles[filepath.ToSlash(f.Path)] = true
 	}
 
 	// Calculate total bytes for progress
@@ -336,6 +336,12 @@ func (v *Verifier) findExtraFiles(expectedFiles map[string]bool) ([]string, erro
 
 		// Use forward slashes for consistency with manifest
 		relPath = filepath.ToSlash(relPath)
+
+		// The receiver's own state (manifests, bitfields, custody log) is
+		// not evidence and must not be reported as extra files.
+		if info.IsDir() && relPath == ".fetchy-state" {
+			return filepath.SkipDir
+		}
 
 		// Check if file is in manifest
 		if !expectedFiles[relPath] {

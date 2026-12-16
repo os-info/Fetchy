@@ -75,12 +75,13 @@ func deriveKeyFromPSK(psk []byte) (*ecdsa.PrivateKey, error) {
 	k.Mod(k, new(big.Int).Sub(n, big.NewInt(1))) // k = k mod (n-1)
 	k.Add(k, big.NewInt(1))                      // k = k + 1, ensuring k >= 1
 
-	// Create the private key
-	priv := new(ecdsa.PrivateKey)
-	priv.Curve = curve
-	priv.D = k
-	priv.PublicKey.X, priv.PublicKey.Y = curve.ScalarBaseMult(k.Bytes())
-
+	// Create the private key from the fixed-width big-endian scalar. Same key
+	// as setting D/X/Y by hand (pinned by TestDeriveKeyFromPSK_Golden), without
+	// the raw big.Int fields deprecated in Go 1.26.
+	priv, err := ecdsa.ParseRawPrivateKey(curve, k.FillBytes(make([]byte, 32)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build derived key: %w", err)
+	}
 	return priv, nil
 }
 
@@ -151,21 +152,15 @@ func getExpectedPublicKey(psk []byte) (*ecdsa.PublicKey, error) {
 
 // publicKeyFingerprint returns a fingerprint of an ECDSA public key.
 func publicKeyFingerprint(pub *ecdsa.PublicKey) []byte {
-	// Serialize the public key coordinates deterministically
-	// Pad to fixed size for consistent hashing
-	xBytes := pub.X.Bytes()
-	yBytes := pub.Y.Bytes()
-
-	// P256 coordinates are 32 bytes each
-	xPadded := make([]byte, 32)
-	yPadded := make([]byte, 32)
-	copy(xPadded[32-len(xBytes):], xBytes)
-	copy(yPadded[32-len(yBytes):], yBytes)
-
-	h := sha256.New()
-	h.Write(xPadded)
-	h.Write(yPadded)
-	return h.Sum(nil)
+	// SHA-256 over the fixed-width X||Y coordinates (32 bytes each for P-256):
+	// the uncompressed point encoding without its 0x04 prefix. A key that
+	// cannot be encoded yields nil, which never matches a valid fingerprint.
+	raw, err := pub.Bytes()
+	if err != nil || len(raw) < 1 || raw[0] != 4 {
+		return nil
+	}
+	sum := sha256.Sum256(raw[1:])
+	return sum[:]
 }
 
 // verifyPeerCertificate creates a verification function that checks if the peer's
@@ -215,6 +210,7 @@ func NewTLSConfig(psk []byte) (*tls.Config, error) {
 	}
 
 	verify := verifyPeerCertificate(expectedPubKey)
+	// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- chain checks are replaced by VerifyPeerCertificate, which pins the leaf to the PSK-derived key
 	config := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,

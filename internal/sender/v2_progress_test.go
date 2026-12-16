@@ -1,10 +1,10 @@
 package sender
 
 import (
-	"context"
 	"testing"
 	"time"
 
+	"github.com/os-info/Fetchy/internal/chunk"
 	"github.com/os-info/Fetchy/internal/manifest"
 	"github.com/os-info/Fetchy/internal/state"
 )
@@ -36,45 +36,56 @@ func TestEmitProgress_CapsAtTotal(t *testing.T) {
 }
 
 // A WAN have/reject often arrives after 50ms (FRA→IAD is ~80–100ms RTT).
-// waitProbe must still be waiting so the piece body is not enqueued.
-func TestWaitProbe_WaitsForHaveBeyond50ms(t *testing.T) {
+// The probe is asynchronous now: the piece body must stay out of the
+// scheduler until the answer, and a late have must leave it out entirely.
+func TestAsyncProbe_LateHaveDoesNotEnqueue(t *testing.T) {
 	x := &v2xfer{
+		s:      &Sender{},
 		sched:  NewScheduler(state.NewBitfield(1), 1, 4<<20),
-		pieces: map[uint32]*pieceSend{0: {hashGen: 1}},
+		pieces: map[uint32]*pieceSend{0: {hashGen: 1, probing: true, probeAt: time.Now()}},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	go func() {
-		time.Sleep(80 * time.Millisecond)
-		x.sched.MarkHave(0)
-	}()
-	started := time.Now()
-	x.waitProbe(ctx, 0)
-	elapsed := time.Since(started)
-	if elapsed < 70*time.Millisecond {
-		t.Fatalf("waitProbe returned after %v, before the delayed have", elapsed)
-	}
-	if !x.sched.hasPiece(0) {
-		t.Fatal("waitProbe returned without a have — would re-send the piece")
+	x.releaseProbes(time.Second) // not due yet
+	time.Sleep(80 * time.Millisecond)
+	x.sched.MarkHave(0)
+	x.releaseProbes(time.Second)
+	if ps := x.pieces[0]; ps.queued {
+		t.Fatal("probe answered with have must not queue the piece body")
 	}
 }
 
-func TestWaitProbe_ReturnsOnReject(t *testing.T) {
+func TestAsyncProbe_RejectEnqueues(t *testing.T) {
+	blk := chunk.Block{Piece: 0, Offset: 0, Length: 4, Data: []byte("abcd"), LastInPiece: true}
 	x := &v2xfer{
+		s:      &Sender{},
 		sched:  NewScheduler(state.NewBitfield(1), 1, 4<<20),
-		pieces: map[uint32]*pieceSend{0: {hashGen: 1}},
+		pieces: map[uint32]*pieceSend{0: {hashGen: 1, probing: true, blocks: []chunk.Block{blk}}},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		x.onReject(0)
-	}()
-	x.waitProbe(ctx, 0)
+	x.onReject(0)
 	if x.sched.hasPiece(0) {
 		t.Fatal("reject must not mark have")
 	}
 	if !x.probeRejected(0) {
-		t.Fatal("waitProbe returned without reject")
+		t.Fatal("reject not recorded")
+	}
+	got, ok := x.sched.Next()
+	if !ok || got.Piece != 0 {
+		t.Fatalf("rejected probe must queue the body, got %+v ok=%v", got, ok)
+	}
+	x.onReject(0) // duplicate reject: no second copy
+	if _, ok := x.sched.Next(); ok {
+		t.Fatal("duplicate reject queued the body twice")
+	}
+}
+
+func TestAsyncProbe_TimeoutEnqueues(t *testing.T) {
+	blk := chunk.Block{Piece: 0, Offset: 0, Length: 4, Data: []byte("abcd"), LastInPiece: true}
+	x := &v2xfer{
+		s:      &Sender{},
+		sched:  NewScheduler(state.NewBitfield(1), 1, 4<<20),
+		pieces: map[uint32]*pieceSend{0: {hashGen: 1, probing: true, probeAt: time.Now().Add(-time.Minute), blocks: []chunk.Block{blk}}},
+	}
+	x.releaseProbes(30 * time.Second)
+	if _, ok := x.sched.Next(); !ok {
+		t.Fatal("unanswered probe past the deadline must queue the body")
 	}
 }

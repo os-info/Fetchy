@@ -25,6 +25,8 @@ const sendLongRU = `Отправить файл или каталог приём
   См. docs/HOWTO-keys.md.
   --slot ID  Слот коллектора на реле Fetchy (не нужен, если коллектор один).
              Не пароль. См. docs/HOWTO-relay.md.
+  --relay-fallback HOST  Запасное реле того же коллектора; пробуется по порядку,
+             если --to недоступен (можно повторять).
 
 Метка дела
   --case TAG   Необязательно. Буквы, цифры, дефис, подчёркивание; до 128.
@@ -49,7 +51,13 @@ const sendLongRU = `Отправить файл или каталог приём
                      (*.tmp, .git, logs). Кавычки в оболочке. Не действует,
                      пока не передадите флаг.
   --chunk-size       Удалён. Используйте --piece-size и --block-size.
-  --compress и --rate-limit принимаются, но на v2 не применяются.
+  --rate-limit RATE  Предел для всех соединений вместе, байт/с, двоичные
+                     единицы (512KB, 10MB; минимум 16KB). Только отправитель.
+  --compress lz4     LZ4 по блокам, только где выгодно. По умолчанию выкл.
+                     Хеши считаются по исходным байтам. Старый приёмник
+                     получает обычные блоки, выводится заметка.
+  --skip-zero        Нулевые блоки идут коротким заголовком; приёмник
+                     записывает нули. По умолчанию выкл.
 
 Продолжение
   Любой обрыв (Ctrl-C, простой, NAT, путь) одинаков: байты назначения и
@@ -58,7 +66,7 @@ const sendLongRU = `Отправить файл или каталог приём
   и подтверждает уже имеющиеся куски. Потеря пути в середине — до 8
   переподключений без повторного запуска.
 
-  --persist держит send при обрывах провайдера: повтор с паузой 2 с … 1 ч,
+  --persist держит send при обрывах провайдера: повтор с паузой 2 с … 2 мин,
   пока все куски не будут have, или Ctrl-C. Неверный ключ и ошибки диска
   назначения всё равно завершают процесс.
 
@@ -103,6 +111,8 @@ Authentifizierung
   Siehe docs/HOWTO-keys.md.
   --slot ID  Kollektor-Slot am Fetchy-Relais (optional bei einem Kollektor).
              Kein Passwort. Siehe docs/HOWTO-relay.md.
+  --relay-fallback HOST  Weiteres Relais desselben Kollektors, der Reihe nach
+             versucht, wenn --to nicht erreichbar ist (wiederholbar).
 
 Fall-Tag
   --case TAG   Optional. Buchstaben, Ziffern, Bindestrich, Unterstrich; max 128.
@@ -124,7 +134,13 @@ Datenebene
   --exclude GLOB     Nur Verzeichnis. Wiederholbar. Namen oder Globs
                      überspringen. Wirkt nur mit Flag.
   --chunk-size       Entfernt. --piece-size und --block-size nutzen.
-  --compress und --rate-limit werden akzeptiert, auf v2 nicht angewandt.
+  --rate-limit RATE  Obergrenze für alle Verbindungen zusammen, Byte/s,
+                     binäre Einheiten (512KB, 10MB; mindestens 16KB). Nur Sender.
+  --compress lz4     LZ4 pro Block, nur wo es sich lohnt. Standard: aus.
+                     Hashes über die Originalbytes. Ältere Empfänger
+                     bekommen normale Blöcke, mit Hinweis.
+  --skip-zero        Null-Blöcke als kurzer Header; der Empfänger
+                     schreibt die Nullen. Standard: aus.
 
 Fortsetzung
   Jeder Abbruch (Ctrl-C, Idle, NAT, Pfad) ist gleich: Zieldaten und
@@ -134,7 +150,7 @@ Fortsetzung
   zwischendrin: bis zu 8 Reconnects ohne erneuten Start.
 
   --persist hält send bei ISP-Ausfällen: neue Wählversuche mit Pause
-  (2s … 1h), bis jedes Stück have ist, oder Strg-C. Falscher Schlüssel
+  (2s … 2m), bis jedes Stück have ist, oder Strg-C. Falscher Schlüssel
   und Ziel-I/O beenden trotzdem.
 
   Beim Fortsetzen springt der Sender über das zusammenhängende Have-Präfix

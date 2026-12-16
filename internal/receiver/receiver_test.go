@@ -242,18 +242,23 @@ func TestFillHaveHashes_OnlyUnknownHaveBits(t *testing.T) {
 	}
 }
 
-func TestSessionCredit_FourMiBTimesN(t *testing.T) {
-	if got := sessionCredit(1); got != 4<<20 {
-		t.Fatalf("N=1 credit=%d, want 4MiB", got)
+func TestSessionCredit_SixteenMiBTimesN(t *testing.T) {
+	// Default 4 MiB pieces: 16 MiB per connection, capped at 256 MiB.
+	cases := []struct {
+		conns uint8
+		want  uint32
+	}{
+		{1, 16 << 20},
+		{4, 64 << 20},
+		{8, 128 << 20},
+		{16, 256 << 20},
+		{32, 256 << 20},
+		{0, 64 << 20}, // unknown: treated as the default 4 connections
 	}
-	if got := sessionCredit(4); got != 16<<20 {
-		t.Fatalf("N=4 credit=%d, want 16MiB", got)
-	}
-	if got := sessionCredit(16); got != 64<<20 {
-		t.Fatalf("N=16 credit=%d, want 64MiB cap", got)
-	}
-	if got := sessionCredit(0); got != 16<<20 {
-		t.Fatalf("N=0 credit=%d, want default 16MiB", got)
+	for _, c := range cases {
+		if got := sessionCredit(c.conns, 4<<20); got != c.want {
+			t.Fatalf("N=%d credit=%d, want %d", c.conns, got, c.want)
+		}
 	}
 }
 
@@ -1021,8 +1026,8 @@ func TestReceiverOnStartCallback(t *testing.T) {
 			gotPeer, gotID, files, total = peer, id, n, sz
 		},
 	})
-	r.config.OnStart("collector (100.1.2.3:9)", "abc", "", "", 1, 100)
-	if gotPeer != "collector (100.1.2.3:9)" || gotID != "abc" || files != 1 || total != 100 {
+	r.config.OnStart("host.example (100.1.2.3:9)", "abc", "", "", 1, 100)
+	if gotPeer != "host.example (100.1.2.3:9)" || gotID != "abc" || files != 1 || total != 100 {
 		t.Fatalf("OnStart %+v %s %d %d", gotPeer, gotID, files, total)
 	}
 }

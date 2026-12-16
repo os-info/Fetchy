@@ -5,11 +5,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/os-info/Fetchy/internal/pathfind"
 	"github.com/os-info/Fetchy/internal/protocol"
 	"github.com/os-info/Fetchy/internal/receiver"
 	"github.com/os-info/Fetchy/internal/transport"
-	"github.com/google/uuid"
 )
 
 // Config is the pull client.
@@ -89,5 +89,3 @@ func dial(ctx context.Context, cfg Config) (transport.Framer, error) {
 	}
 	return mux, nil
 }
-
-

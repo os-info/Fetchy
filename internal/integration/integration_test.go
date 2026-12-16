@@ -121,7 +121,7 @@ func TestEndToEndDirectory(t *testing.T) {
 	compareDirectories(t, testDirPath, receiverDir)
 }
 
-// TestEndToEndResume tests resuming an interrupted v2 transfer (sidecar kept).
+// TestEndToEndResume tests resuming an interrupted v2 transfer (resume journal kept).
 func TestEndToEndResume(t *testing.T) {
 	t.Parallel()
 
@@ -156,6 +156,7 @@ func TestEndToEndResume(t *testing.T) {
 		PieceSize:   testPieceSize,
 		BlockSize:   testBlockSize,
 		Connections: 1,
+		SendWindow:  2 * testPieceSize, // in flight at the first have: the transfer stays incomplete
 		OnHave: func(uint32) {
 			cancelOnce.Do(sendCancel)
 		},
@@ -167,9 +168,9 @@ func TestEndToEndResume(t *testing.T) {
 		t.Fatal("receiver: expected incomplete error")
 	}
 
-	bfPath := filepath.Join(receiverDir, ".fetchy-state", state.ResumeKey(m)+".bitfield")
-	if _, err := os.Stat(bfPath); err != nil {
-		t.Fatalf("expected bitfield at %s: %v", bfPath, err)
+	jPath := filepath.Join(receiverDir, ".fetchy-state", state.ResumeKey(m)+".journal")
+	if info, err := os.Stat(jPath); err != nil || info.Size() <= 32 {
+		t.Fatalf("expected resume journal with records at %s: %v", jPath, err)
 	}
 
 	recv2 := receiver.NewReceiver(receiver.Config{

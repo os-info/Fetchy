@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/os-info/Fetchy/internal/pathfind"
 )
@@ -60,19 +61,28 @@ func parseEmbeddedInt(s string) int {
 	return n
 }
 
+func untilNUL(s string) string {
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
 // GetEmbeddedConfig returns the config injected at build time.
 func GetEmbeddedConfig() Config {
+	// A --patch'ed template keeps each field at sentinelWidth bytes with NUL
+	// padding; Go strings carry their length, so trim at the first NUL.
 	cfg := Config{
-		ServerAddr:           embeddedServerAddr,
-		PSKHex:               embeddedPSKHex,
-		Profile:              embeddedProfile,
-		Mode:                 embeddedMode,
-		CaseNumber:           embeddedCaseNumber,
-		Examiner:             embeddedExaminer,
-		Org:                  embeddedOrg,
-		Notes:                embeddedNotes,
-		Format:               embeddedFormat,
-		PhoneHome:            embeddedPhoneHome,
+		ServerAddr:           untilNUL(embeddedServerAddr),
+		PSKHex:               untilNUL(embeddedPSKHex),
+		Profile:              untilNUL(embeddedProfile),
+		Mode:                 untilNUL(embeddedMode),
+		CaseNumber:           untilNUL(embeddedCaseNumber),
+		Examiner:             untilNUL(embeddedExaminer),
+		Org:                  untilNUL(embeddedOrg),
+		Notes:                untilNUL(embeddedNotes),
+		Format:               untilNUL(embeddedFormat),
+		PhoneHome:            untilNUL(embeddedPhoneHome),
 		PhoneHomeIncludeCase: embeddedPhoneHomeIncludeCase == "1",
 		KeyID:                embeddedKeyID,
 		Slot:                 embeddedSlot,

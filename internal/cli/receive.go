@@ -33,6 +33,7 @@ var (
 	receiveOutput         string
 	receiveOnce           bool
 	receiveNoProgress     bool
+	receiveRunningHash    bool
 	receiveMaxConnections int
 	receiveKeyDir         string
 	receiveDepot          string
@@ -53,10 +54,11 @@ func init() {
 	receiveCmd.Flags().StringVarP(&receiveOutput, "output", "o", ".", "Directory for files and .fetchy-state (default .)")
 	receiveCmd.Flags().BoolVar(&receiveOnce, "once", false, "Exit after one transfer (default: stay up)")
 	receiveCmd.Flags().BoolVar(&receiveNoProgress, "no-progress", false, "Disable the progress bar")
+	receiveCmd.Flags().BoolVar(&receiveRunningHash, "running-hash", false, "Hash large files while they arrive; skip the final full read when every piece landed this session (else full read)")
 	receiveCmd.Flags().IntVar(&receiveMaxConnections, "max-connections", 0, "Max concurrent joins, not transfers (0 = 16, max 256; ~4 joins/sender)")
 	receiveCmd.Flags().StringVar(&receiveKeyDir, "key-dir", "", "Directory of *.key files (multi-PSK; exclusive with --key/--key-file)")
 	receiveCmd.Flags().StringVar(&receiveDepot, "depot", "", "Read-only tool locker; enables fetchy get on this listener")
-	receiveCmd.Flags().StringVar(&receiveRelay, "relay", "", "Reverse-connect to this relay (host or host:port); exclusive with --listen/--port")
+	receiveCmd.Flags().StringVar(&receiveRelay, "relay", "", "Reverse-connect to this relay (host or host:port; comma-separate several to park on each for failover); exclusive with --listen/--port")
 	receiveCmd.Flags().StringVar(&receiveTokenFile, "token-file", "", "Relay token file (required with --relay)")
 	receiveCmd.Flags().StringVar(&receiveSlot, "slot", "", "Relay slot id (default: stem of --token-file)")
 
@@ -83,10 +85,12 @@ func runReceive(cmd *cobra.Command, args []string) error {
 	if receiveKeyDir != "" && (receiveKey != "" || receiveKeyFile != "") {
 		return fmt.Errorf("cannot combine --key-dir with --key or --key-file")
 	}
+	noteKernelBuffers(os.Stderr)
 
 	config := receiver.Config{
 		OutputDir:      receiveOutput,
 		MaxConnections: receiveMaxConnections,
+		RunningHash:    receiveRunningHash,
 		DepotRoot:      receiveDepot,
 		Relay:          receiveRelay,
 		OnDepotSend: func(ctx context.Context, conn transport.Framer, sessionID string, piece, block uint32, absPath string) error {
@@ -194,7 +198,7 @@ func runReceive(cmd *cobra.Command, args []string) error {
 	}
 	config.OnStatus = func(msg string) {
 		fmt.Println()
-		fmt.Println(i18n.T(msg))
+		fmt.Println(msg)
 	}
 	config.OnHashProgress = func(done, total int64, _ string) {
 		fmt.Print(i18n.T(i18n.KHashedProgress, formatBytes(done), formatBytes(total)))
@@ -281,6 +285,10 @@ func runReceive(cmd *cobra.Command, args []string) error {
 
 	if receiveErr != nil && receiveErr != context.Canceled {
 		return fmt.Errorf("%s: %w", i18n.T(i18n.KReceiveFailed), receiveErr)
+	}
+	if ctx.Err() != nil {
+		// Interrupted: do not print a "Transfer complete" line.
+		return nil
 	}
 
 	// Print summary

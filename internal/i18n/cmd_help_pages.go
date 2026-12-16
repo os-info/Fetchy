@@ -27,6 +27,8 @@ Authentication
   (same bytes as on the collector). See docs/HOWTO-keys.md.
   --slot ID  Collector slot on a fetchy relay (optional if the relay has
              one collector). Not a password. See docs/HOWTO-relay.md.
+  --relay-fallback HOST  Another relay the collector parks on, tried in order
+             when --to cannot be reached (repeatable). See docs/HOWTO-relay.md.
 
 Case tag
   --case TAG   Optional. Letters, digits, hyphen, underscore; max 128.
@@ -54,7 +56,15 @@ Data plane
                      shell. Not applied unless you pass the flag;
                      forensic drops keep .git unless you exclude it.
   --chunk-size       Removed. Use --piece-size and --block-size.
-  --compress and --rate-limit are accepted but not applied on the v2 plane.
+  --rate-limit RATE  Cap on all data connections together, bytes per
+                     second in binary units (512KB, 10MB = 10 MiB/s;
+                     minimum 16KB). Applies to the sender only.
+  --compress lz4     Per-block LZ4, only on blocks where it pays. Off by
+                     default (auto and on mean lz4; none turns it off).
+                     Hashes stay over the original bytes. An older
+                     receiver gets plain blocks and a note is printed.
+  --skip-zero        All-zero blocks travel as a short header; the
+                     receiver writes the zeros. Off by default.
 
 Resume
   Any drop (Ctrl-C, idle timeout, NAT reset, path fail) is the same: dest
@@ -64,7 +74,7 @@ Resume
   to 8 times without you re-running.
 
   --persist keeps that send running through ISP drops: backoff redial
-  (2s … 1h) until every piece is have, or you Ctrl-C. Bad key and dest
+  (2s … 2m) until every piece is have, or you Ctrl-C. Bad key and dest
   I/O still exit. Lid-close and power-off still stop the process.
 
   On resume the sender seeks past the contiguous already-have prefix and
@@ -102,7 +112,7 @@ Destination
   --output PATH   Local file. For all: PATH is the disk image; triage
                   is PATH with .triage.tar.gz, memory is .memory.raw.
   --to HOST       Same v2 send path as fetchy send. Remote full-disk is
-                  always raw. --format is local only (raw, split, e01, aff4).
+                  always raw. --format is local only (raw, split, aff4).
 
 --list-disks prints devices and exits; it does not require a key.
 --disk must be a path from that list (blocks arbitrary file reads as

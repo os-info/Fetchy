@@ -3,6 +3,7 @@ package manifest
 import (
 	"errors"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -563,5 +564,25 @@ func TestAddFile_DirHasZeroPieces(t *testing.T) {
 	}
 	if _, _, _, ok := m.PieceSpan(0); !ok {
 		t.Fatal("piece 0 should belong to the file")
+	}
+}
+
+// Windows senders before 1.4.6 put '\' on the wire. The receiver must store
+// sub\note.txt as sub/note.txt, and the traversal checks still apply.
+func TestValidate_BackslashSeparatorsNormalized(t *testing.T) {
+	ok := NewManifest()
+	ok.AddFile(FileMeta{Path: `sub\deeper\note.txt`, Size: 3})
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if got := filepath.ToSlash(ok.Files[0].Path); got != "sub/deeper/note.txt" {
+		t.Fatalf("path = %q, want sub/deeper/note.txt", got)
+	}
+	for _, bad := range []string{`..\evil.txt`, `sub\..\..\evil.txt`, `\\host\share\x`, `\rooted.txt`, `C:\Windows\x`} {
+		m := NewManifest()
+		m.AddFile(FileMeta{Path: bad, Size: 1})
+		if err := m.Validate(); err == nil {
+			t.Errorf("Validate(%q) = nil, want error", bad)
+		}
 	}
 }

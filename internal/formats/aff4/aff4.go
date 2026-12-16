@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"os"
 	"time"
 )
@@ -43,7 +44,7 @@ type Writer struct {
 	totalWritten int64
 	imageURN     string
 	volumeURN    string
-	hash         [sha256.Size]byte
+	hash         hash.Hash // SHA-256 of every image byte, in order
 	closed       bool
 }
 
@@ -74,6 +75,7 @@ func NewWriter(basePath string) (*Writer, error) {
 		segBuf:      make([]byte, DefaultSegmentSize),
 		imageURN:    imageURN,
 		volumeURN:   volumeURN,
+		hash:        sha256.New(),
 	}
 
 	// Write container identification file
@@ -130,11 +132,9 @@ func (w *Writer) flushSegment() error {
 
 	data := w.segBuf[:w.segPos]
 
-	// Update running hash
-	h := sha256.Sum256(data)
-	for i := range w.hash {
-		w.hash[i] ^= h[i]
-	}
+	// Running SHA-256 over the image bytes. Before 1.4.6 this XORed the
+	// per-segment SHA-256 values and still labeled the result "sha256:".
+	w.hash.Write(data)
 
 	entryName := fmt.Sprintf("%s/%08d", w.imageURN, w.segmentIdx)
 	entry, err := w.zipWriter.Create(entryName)
@@ -206,7 +206,7 @@ func (w *Writer) writeMetadata() error {
 	buf.WriteString(fmt.Sprintf("  aff4:size \"%d\"^^xsd:long ;\n", w.totalWritten))
 	buf.WriteString(fmt.Sprintf("  aff4:dataStream <%s> ;\n", w.imageURN))
 
-	hashHex := hex.EncodeToString(w.hash[:])
+	hashHex := hex.EncodeToString(w.hash.Sum(nil))
 	buf.WriteString(fmt.Sprintf("  aff4:hash \"sha256:%s\" ;\n", hashHex))
 
 	// Add user-supplied metadata

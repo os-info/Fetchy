@@ -34,7 +34,7 @@ func init() {
 	acquireCmd.Flags().String("disk", "", "Device to image (must appear in --list-disks); required for full-disk and all")
 	acquireCmd.Flags().String("to", "", "Stream to this receiver (host or host:port); exclusive with --output")
 	acquireCmd.Flags().String("output", "", "Local path; exclusive with --to")
-	acquireCmd.Flags().String("format", "raw", "Local full-disk format only: raw, split, e01, aff4")
+	acquireCmd.Flags().String("format", "raw", "Local full-disk format only: raw, split, aff4")
 	acquireCmd.Flags().StringP("key", "k", "", "PSK on the command line (visible in ps; prefer --key-file)")
 	acquireCmd.Flags().String("key-file", "", "Read PSK from file (required with --to)")
 	acquireCmd.Flags().String("key-id", "", "SNI tenant id (default: basename of --key-file)")

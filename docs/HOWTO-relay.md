@@ -97,6 +97,27 @@ The filename stem is the **slot** (`lab-ams`). Senders pass `--slot lab-ams`.
 
    If the relay has only one collector parked, `--slot` can be omitted.
 
+## Failover: more than one relay
+
+A collector can park on several relays at once, so it stays reachable when
+one relay, its host or its uplink goes down:
+
+    fetchy receive --relay relay-a.example.com,relay-b.example.com --token-file lab-ams.token -o /evidence
+
+Every relay must hold the collector's token (`fetchy relay --token-dir ...`
+on each). The collector redials each relay with backoff on its own; it only
+fails at start if every relay refuses it.
+
+Senders list the other relays with `--relay-fallback`:
+
+    fetchy send ./image.dd --to relay-a.example.com --relay-fallback relay-b.example.com       --slot lab-ams --key-file acme.key --persist
+
+If `--to` cannot be reached, the sender tries the fallbacks in order. With
+`--persist`, a transfer whose relay drops mid-way redials (the relay that
+worked last first, then the others) and resumes through the next relay from
+the pieces already on the collector. The data stays end-to-end encrypted with
+the customer key whichever relay carries it.
+
 ## Rotate or revoke
 
 - Rotate: new `tokengen` for that slot, copy to the collector, restart

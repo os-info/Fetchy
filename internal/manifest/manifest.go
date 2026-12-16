@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/os-info/Fetchy/internal/hash"
 	"github.com/google/uuid"
+	"github.com/os-info/Fetchy/internal/hash"
 )
 
 // v2 piece / block size bounds (power-of-two).
@@ -48,15 +48,20 @@ type FileMeta struct {
 
 // Manifest describes an entire transfer including all files and their chunks.
 type Manifest struct {
-	ID          string     `json:"id"` // unique transfer ID (UUID)
-	Created     time.Time  `json:"created"`
-	Case        string     `json:"case,omitempty"` // optional operator tag (single path component)
-	TotalSize   int64      `json:"total_size"`
-	TotalChunks int        `json:"total_chunks"`
-	ChunkSize   int64      `json:"chunk_size"` // default chunk size used (v1)
-	PieceSize   int64      `json:"piece_size"` // v2 piece size
-	BlockSize   int64      `json:"block_size"` // v2 block size within a piece
-	TotalPieces int        `json:"total_pieces"`
+	ID          string    `json:"id"` // unique transfer ID (UUID)
+	Created     time.Time `json:"created"`
+	Case        string    `json:"case,omitempty"` // optional operator tag (single path component)
+	TotalSize   int64     `json:"total_size"`
+	TotalChunks int       `json:"total_chunks"`
+	ChunkSize   int64     `json:"chunk_size"` // default chunk size used (v1)
+	PieceSize   int64     `json:"piece_size"` // v2 piece size
+	BlockSize   int64     `json:"block_size"` // v2 block size within a piece
+	TotalPieces int       `json:"total_pieces"`
+	// DigestAlgos are the whole-file digests the sender will send before
+	// complete (sender --digest). A receiver that sees it refuses to finalize
+	// a transfer whose source digests did not all arrive. Empty: the sender
+	// sends none (and an older sender never says).
+	DigestAlgos []string   `json:"digest_algos,omitempty"`
 	Files       []FileMeta `json:"files"`
 }
 
@@ -316,6 +321,12 @@ func (m *Manifest) Validate() error {
 		if f.Path == "" {
 			return ErrEmptyFilePath
 		}
+		// Wire paths use '/'. Senders before 1.4.6 on Windows sent '\';
+		// treat it as a separator so sub\note.txt lands as sub/note.txt on
+		// Linux and macOS too (a literal '\' cannot appear in a Windows name).
+		// UNC (\\host) and root-relative (\x) become //host and /x and are
+		// refused as traversal just below.
+		f.Path = strings.ReplaceAll(f.Path, `\`, "/")
 		// Check for path traversal attempts
 		if strings.Contains(f.Path, "..") || filepath.IsAbs(f.Path) || strings.HasPrefix(f.Path, "/") || strings.HasPrefix(f.Path, "\\") {
 			return ErrPathTraversal

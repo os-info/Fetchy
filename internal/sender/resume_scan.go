@@ -97,8 +97,10 @@ func (s *resumeScan) emitTick(now time.Time) {
 		return
 	}
 	elapsed := now.Sub(s.start).Seconds()
+	// A rate needs time to mean anything: a prefix skipped in well under a
+	// second would show an absurd figure (hundreds of millions of MB/s).
 	var rate float64
-	if elapsed > 0 {
+	if elapsed >= 1 {
 		rate = float64(s.skipped) / elapsed
 	}
 	eta := "unknown"

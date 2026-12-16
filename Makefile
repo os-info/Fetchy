@@ -6,18 +6,22 @@ BINARY := fetchy
 # Module path from go.mod
 MODULE := $(shell awk '/^module /{print $$2; exit}' go.mod)
 
-# Version info (override: make VERSION=1.0.1)
-# L-11: VERSION is interpolated into -ldflags; must match ^[A-Za-z0-9._+-]+$
-# (enforced by check-version via env, not make expansion).
-VERSION ?= 1.4.4
-export VERSION
-GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-BUILD_TIME := $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
+# Version info for development builds. The git tag is the source of truth.
+# L-11: these are interpolated into -ldflags; check-version validates them
+# via env, not make expansion.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+# Expand once so every reference (and every target) sees the same values.
+VERSION := $(VERSION)
+COMMIT := $(COMMIT)
+BUILD_DATE := $(BUILD_DATE)
+export VERSION COMMIT BUILD_DATE
 
 # Linker flags for version injection (-ldflags stays quoted at the go build site)
 LDFLAGS := -X $(MODULE)/pkg/version.Version=$(VERSION) \
-           -X $(MODULE)/pkg/version.GitCommit=$(GIT_COMMIT) \
-           -X $(MODULE)/pkg/version.BuildTime=$(BUILD_TIME)
+           -X $(MODULE)/pkg/version.Commit=$(COMMIT) \
+           -X $(MODULE)/pkg/version.BuildDate=$(BUILD_DATE)
 
 # Go commands
 GO := go
@@ -30,6 +34,8 @@ COVERAGE_FILE := coverage.out
 
 check-version:
 	@bash -c '[[ "$$VERSION" =~ ^[A-Za-z0-9._+-]+$$ ]]' || { echo "invalid VERSION"; exit 1; }
+	@bash -c '[[ "$$COMMIT" =~ ^[A-Za-z0-9._+-]+$$ ]]' || { echo "invalid COMMIT"; exit 1; }
+	@bash -c '[[ "$$BUILD_DATE" =~ ^[A-Za-z0-9.:_+-]+$$ ]]' || { echo "invalid BUILD_DATE"; exit 1; }
 
 # Cross-compilation targets
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
@@ -81,6 +87,11 @@ test-cross:
 	    rm -f /tmp/fetchy-test-$$os-$$pkg /tmp/fetchy-test-$$os-$$pkg.exe; \
 	  done; \
 	done
+	@# Build-tagged preallocation, lock and sync files on the other targets.
+	@for t in darwin/arm64 windows/arm64 freebsd/amd64; do \
+	  echo "GOOS=$${t%/*} GOARCH=$${t#*/} go vet ./internal/receiver ./internal/state"; \
+	  GOOS=$${t%/*} GOARCH=$${t#*/} $(GO) vet ./internal/receiver ./internal/state || exit 1; \
+	done
 	@echo "cross test compile ok"
 
 test-all: test test-integration test-race
@@ -115,6 +126,11 @@ lint:
 	fi
 
 # ISO targets
+# SHA-256 of antiX-23-net_x64-net.iso as published beside it on SourceForge
+# (antiX-23-net_x64-net.iso.sha256). build-iso.sh refuses an unpinned base.
+ANTIX_SHA256 ?= f6a4ca0728c4d4f41ef4ded86cb22c39a06dc0b9d306d714eee8c872e10e3927
+export ANTIX_SHA256
+
 iso: check-version
 	@echo "Building Linux binary for ISO..."
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build \
