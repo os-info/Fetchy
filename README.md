@@ -6,7 +6,7 @@ Built by [osinfo.com](https://osinfo.com). Free software under the [Apache Licen
 
 Fetchy moves multi-terabyte datasets across networks where a single dropped TCP stream would otherwise restart from byte zero. It is built for remote forensic image collection and OS image distribution: TLS 1.3 with a pre-shared key, binary piece/block transfer, and resume that reconstructs progress from disk.
 
-Latest release: **v1.4.6**. The version is the git tag: `fetchy version` prints it.
+Latest release: **v1.4.7**. The version is the git tag: `fetchy version` prints it.
 
 ## Key Features
 

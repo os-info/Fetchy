@@ -152,7 +152,38 @@ func (s *v2Session) cachedFinal(sources map[string]hash.FileDigest) (*protocol.F
 	}
 	fv := rec.Verify
 	fv.Cached = true
+	// The stored hash is under the labels of the sender that asked first;
+	// hash the stored dest digests again under this sender's labels.
+	if fv.FinalHashKind == protocol.FinalHashDigests {
+		s.mu.Lock()
+		labels := make(map[string]string, len(s.digestLabels))
+		for k, v := range s.digestLabels {
+			labels[k] = v
+		}
+		s.mu.Unlock()
+		if sum, ok := protocol.DigestSetHash(labelDigests(rec.DestDigests, labels)); ok {
+			fv.FinalHash = sum
+		}
+	}
 	return &fv, true
+}
+
+// labelDigests returns ds with each path replaced by the path the sender
+// announced its digest under (labels: normalized -> wire), so the final hash
+// equals the sender's DigestSetHash over its own digests. ds is returned
+// unchanged when no label applies (every current sender).
+func labelDigests(ds []hash.FileDigest, labels map[string]string) []hash.FileDigest {
+	if len(labels) == 0 {
+		return ds
+	}
+	out := make([]hash.FileDigest, len(ds))
+	copy(out, ds)
+	for i := range out {
+		if l, ok := labels[out[i].Path]; ok {
+			out[i].Path = l
+		}
+	}
+	return out
 }
 
 // storeFinal persists a verified or mismatch result (temp file, fsync,
@@ -249,7 +280,7 @@ func (s *v2Session) buildFinal(result string, err error) *protocol.FinalVerify {
 	}
 	dest := s.destDigests()
 	fv.Files = dest
-	if sum, ok := protocol.DigestSetHash(dest); ok {
+	if sum, ok := protocol.DigestSetHash(labelDigests(dest, s.digestLabels)); ok {
 		fv.FinalHash, fv.FinalHashKind = sum, protocol.FinalHashDigests
 	} else if result == protocol.VerifyVerified {
 		fv.FinalHash, fv.FinalHashKind = protocol.PieceSetHash(s.hashes), protocol.FinalHashPieces

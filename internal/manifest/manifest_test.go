@@ -293,7 +293,7 @@ func TestValidatePathTraversal(t *testing.T) {
 		{
 			name:    "path starting with backslash",
 			path:    "\\Windows\\System32",
-			wantErr: ErrPathTraversal,
+			wantErr: ErrWindowsPath,
 		},
 		{
 			name:    "valid relative path",
@@ -313,7 +313,7 @@ func TestValidatePathTraversal(t *testing.T) {
 		{
 			name:    "windows unc",
 			path:    `\\server\share\file`,
-			wantErr: ErrPathTraversal,
+			wantErr: ErrWindowsPath,
 		},
 		{
 			name:    "dot-dot as filename component after clean",

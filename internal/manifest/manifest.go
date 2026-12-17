@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -321,29 +322,31 @@ func (m *Manifest) Validate() error {
 		if f.Path == "" {
 			return ErrEmptyFilePath
 		}
-		// Wire paths use '/'. Senders before 1.4.6 on Windows sent '\';
-		// treat it as a separator so sub\note.txt lands as sub/note.txt on
-		// Linux and macOS too (a literal '\' cannot appear in a Windows name).
-		// UNC (\\host) and root-relative (\x) become //host and /x and are
-		// refused as traversal just below.
+		// SECURITY: Reject Windows absolute paths and UNC paths (I3 — INFO),
+		// on the raw wire string so every receiver OS refuses them the same way.
+		if windowsRooted(f.Path) {
+			return ErrWindowsPath
+		}
+		// Wire paths use '/'. Windows senders before the separator fix sent
+		// '\'; treat it as a separator so sub\note.txt lands as sub/note.txt
+		// on Linux and macOS too (a literal '\' cannot appear in a Windows name).
 		f.Path = strings.ReplaceAll(f.Path, `\`, "/")
 		// Check for path traversal attempts
-		if strings.Contains(f.Path, "..") || filepath.IsAbs(f.Path) || strings.HasPrefix(f.Path, "/") || strings.HasPrefix(f.Path, "\\") {
+		if strings.Contains(f.Path, "..") || filepath.IsAbs(f.Path) || strings.HasPrefix(f.Path, "/") {
 			return ErrPathTraversal
 		}
 		if strings.ContainsAny(f.Path, "\x00\n\r\t") {
 			return ErrPathTraversal
 		}
-		// SECURITY: Reject Windows absolute paths and UNC paths (I3 — INFO).
-		if strings.HasPrefix(f.Path, `\\`) {
-			return ErrWindowsPath
-		}
 		// Clean and verify the path doesn't escape
-		cleaned := filepath.Clean(f.Path)
+		cleaned := path.Clean(f.Path)
 		if strings.HasPrefix(cleaned, "..") {
 			return ErrPathTraversal
 		}
 		// SECURITY: Store the cleaned path back to prevent later use of unclean paths (M20).
+		// path.Clean, not filepath.Clean: the stored form stays '/' on every
+		// OS (filepath.Clean turns '/' into '\' on Windows, and a Windows
+		// sender then put '\' on the wire again).
 		f.Path = cleaned
 		if err := validWindowsPath(f.Path); err != nil {
 			return err
@@ -427,6 +430,30 @@ func (m *Manifest) Validate() error {
 	}
 
 	return nil
+}
+
+// NormalizeWirePath is the form Validate stores for a wire path: '\' read as
+// a separator, then cleaned, '/'-separated on every OS. It does no safety
+// checks; use it only to match a wire path against a validated manifest.
+func NormalizeWirePath(p string) string {
+	return path.Clean(strings.ReplaceAll(p, `\`, "/"))
+}
+
+// windowsRooted reports a raw wire path that Windows would resolve outside
+// the destination: UNC or device (\\host, //host, \\?\), root-relative (\x),
+// or a drive-letter prefix (C:\x, C:/x, C:x). Only a leading single ASCII
+// letter followed by ':' counts as a drive.
+func windowsRooted(p string) bool {
+	if p != "" && p[0] == '\\' {
+		return true // root-relative, and UNC/device (\\, \/)
+	}
+	if len(p) >= 2 && p[0] == '/' && (p[1] == '/' || p[1] == '\\') {
+		return true // UNC with forward slashes
+	}
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+		return true
+	}
+	return false
 }
 
 func anyFileHasPieceCount(m *Manifest) bool {

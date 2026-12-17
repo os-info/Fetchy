@@ -154,6 +154,10 @@ type Sender struct {
 	probes        int64           // probe hashes sent (atomic; tests)
 	maxTracked    int32
 
+	// wrapConn is a test hook: wraps the control connection before the
+	// handshake (tests rewrite what goes on the wire). nil in production.
+	wrapConn func(transport.Framer) transport.Framer
+
 	pfMu         sync.Mutex
 	pf           *pathfind.Client
 	pfEP         pathfind.Endpoint
@@ -421,6 +425,9 @@ func (s *Sender) relayALPNs(base ...string) []string {
 }
 
 func (s *Sender) handshakeOn(conn transport.Framer, pieceSize, blockSize uint32) error {
+	if s.wrapConn != nil {
+		conn = s.wrapConn(conn)
+	}
 	s.conn = conn
 	if pieceSize == 0 {
 		pieceSize = 4 << 20

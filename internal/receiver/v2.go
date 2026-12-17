@@ -235,6 +235,11 @@ type v2Session struct {
 	custodyHead   string                // custody head after the end record
 	final         *protocol.FinalVerify // final verify result once known
 	run           *runningHash          // nil unless receive --running-hash
+
+	// digestLabels maps a normalized digest path to the path the sender put
+	// on the wire, when they differ (an older Windows sender sent 'a\b').
+	// Only the final hash uses it, so it matches the sender's own.
+	digestLabels map[string]string
 }
 
 func newReceiverLog(conn transport.Framer, authID string, m *manifest.Manifest, outDir string, have *state.Bitfield) *xferlog.Record {
@@ -1100,8 +1105,13 @@ func (s *v2Session) handleDigest(payload []byte) error {
 	if err != nil {
 		return err
 	}
+	// Match the digest to the manifest the way Validate normalized it: a
+	// Windows sender before the separator fix announces 'sub\f.bin' for the
+	// manifest's sub/f.bin. Only an exact manifest path is accepted after.
+	wire := d.Path
+	d.Path = manifest.NormalizeWirePath(wire)
 	if s.m == nil || !filePathInManifest(s.m, d.Path) {
-		return fmt.Errorf("digest: unknown path %q", d.Path)
+		return fmt.Errorf("digest: unknown path %q", wire)
 	}
 	s.mu.Lock()
 	if s.sourceDigests == nil {
@@ -1112,6 +1122,14 @@ func (s *v2Session) handleDigest(payload []byte) error {
 		return fmt.Errorf("digest: too many entries")
 	}
 	s.sourceDigests[d.Path] = d
+	if wire != d.Path {
+		if s.digestLabels == nil {
+			s.digestLabels = make(map[string]string)
+		}
+		s.digestLabels[d.Path] = wire
+	} else {
+		delete(s.digestLabels, d.Path)
+	}
 	s.mu.Unlock()
 	if s.r != nil && s.r.config.OnDigest != nil && !d.DestOnly {
 		s.r.config.OnDigest("source", d)
